@@ -100,10 +100,43 @@ export interface Citation {
   similarity: number;
 }
 
+export interface LanguageSpec {
+  code: string;
+  name_en: string;
+  native_name: string;
+  speech_locale: string;
+  sample_prompt: string;
+}
+
+export interface DocumentLineupItem {
+  doc_type: string;
+  label_en: string;
+  label_hi: string;
+  category: string;
+  requirement_note_en: string;
+  requirement_note_hi: string;
+  applicable_schemes: string[];
+  is_optional_by_default: boolean;
+  status: "missing" | "pending_verify" | "verified";
+  document?: CitizenDocument;
+}
+
+export interface MissingDocumentPrompt {
+  doc_type: string;
+  label_en: string;
+  label_hi: string;
+  label_localized: string;
+  scheme_slug: string;
+  required: boolean;
+  reason_en: string;
+  reason_localized: string;
+}
+
 export interface FollowUpQuestion {
   field_key: string;
   question_hi: string;
   question_en: string;
+  question_localized?: string;
   answer_type: string;
 }
 
@@ -148,12 +181,16 @@ export interface Application {
 export interface VoiceTurnResponse {
   conversation_id: string;
   transcribed_text?: string;
+  language: string;
+  language_label?: string;
   intent: string;
+  reply_localized: string;
   reply_hi: string;
   reply_en: string;
   speech_text: string;
   matched_schemes: MatchedSchemeResult[];
   follow_up_questions: FollowUpQuestion[];
+  missing_document_prompts: MissingDocumentPrompt[];
   application_draft: Application | null;
 }
 

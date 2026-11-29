@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS citizen_documents (
         'caste_certificate',
         'land_record',
         'ration_card',
+        'samagra_id',
         'domicile_certificate',
         'photo',
         'other'

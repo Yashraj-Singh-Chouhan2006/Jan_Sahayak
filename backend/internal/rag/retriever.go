@@ -71,19 +71,33 @@ func (r *Retriever) RetrieveContext(ctx context.Context, citizen *models.Citizen
 	return chunks, nil
 }
 
-// DetectExplicitSchemeSlug identifies well-known scheme names in Hindi, Hinglish, or English queries.
+// DetectExplicitSchemeSlug identifies well-known scheme names in Hindi, regional languages, Hinglish, or English queries.
 func DetectExplicitSchemeSlug(text string) string {
 	low := strings.ToLower(text)
 	switch {
-	case strings.Contains(low, "kisan") || strings.Contains(text, "किसान"):
+	case strings.Contains(low, "kisan") || strings.Contains(text, "किसान") ||
+		strings.Contains(text, "কিষাণ") || strings.Contains(text, "கிசான்") ||
+		strings.Contains(text, "కిసాన్") || strings.Contains(text, "કિસાન") ||
+		strings.Contains(text, "ಕಿಸಾನ್") || strings.Contains(text, "ਕਿਸਾਨ") ||
+		strings.Contains(text, "കിസാൻ") || strings.Contains(text, "କିସାନ"):
 		return "pm-kisan"
-	case strings.Contains(low, "ladli") || strings.Contains(low, "behna") || strings.Contains(text, "लाड़ली") || strings.Contains(text, "लाडली"):
+	case strings.Contains(low, "ladli") || strings.Contains(low, "behna") ||
+		strings.Contains(text, "लाड़ली") || strings.Contains(text, "लाडली") ||
+		strings.Contains(text, "लाडकी"):
 		return "ladli-behna"
-	case strings.Contains(low, "ayushman") || strings.Contains(low, "pmjay") || strings.Contains(low, "pm-jay") || strings.Contains(text, "आयुष्मान"):
+	case strings.Contains(low, "ayushman") || strings.Contains(low, "pmjay") || strings.Contains(low, "pm-jay") ||
+		strings.Contains(text, "आयुष्मान") || strings.Contains(text, "आयुष्यमान") ||
+		strings.Contains(text, "ஆயுஷ்மான்") || strings.Contains(text, "ఆయుష్మాన్") ||
+		strings.Contains(text, "આયુષ્માન"):
 		return "ayushman-bharat"
-	case strings.Contains(low, "mudra") || strings.Contains(low, "msme") || strings.Contains(text, "मुद्रा"):
+	case strings.Contains(low, "mudra") || strings.Contains(low, "msme") ||
+		strings.Contains(text, "मुद्रा") || strings.Contains(text, "মুদ্রা") ||
+		strings.Contains(text, "முத்ரா") || strings.Contains(text, "ముద్రా") ||
+		strings.Contains(text, "મુદ્રા"):
 		return "pm-mudra"
-	case strings.Contains(low, "awas") || strings.Contains(low, "pmay") || strings.Contains(text, "आवास"):
+	case strings.Contains(low, "awas") || strings.Contains(low, "pmay") ||
+		strings.Contains(text, "आवास") || strings.Contains(text, "आवास योजना") ||
+		strings.Contains(text, "আবাস"):
 		return "pm-awas-gramin"
 	default:
 		return ""

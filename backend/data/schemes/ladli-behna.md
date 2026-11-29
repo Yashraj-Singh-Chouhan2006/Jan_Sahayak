@@ -30,9 +30,10 @@ Mukhyamantri Ladli Behna Yojana is a flagship state welfare scheme aimed at enha
 
 ## Required Documents
 - **aadhaar**: Aadhaar Card (linked to mobile & bank DBT)
+- **samagra_id**: Samagra ID / Family ID (Madhya Pradesh household verification)
 - **bank_passbook**: Single-holder Bank Passbook with DBT active (Account No & IFSC)
 - **income_certificate**: Family Income Certificate (or verified income declaration <= ₹2,50,000)
-- **domicile_certificate**: MP Domicile / Samagra ID / Ration Card showing Madhya Pradesh residence
+- **domicile_certificate**: MP Domicile / Residence Certificate (Optional if Samagra ID verifies MP residence)
 
 ## Application Questions Not Covered by Standard IDs
 1. What is your marital status (Married, Widowed, Divorced, or Abandoned)? (`marital_status`)

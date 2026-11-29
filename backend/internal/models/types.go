@@ -161,12 +161,49 @@ type Citation struct {
 	Similarity float64 `json:"similarity"`
 }
 
-// FollowUpQuestion represents a concise Hindi/English clarification question.
+// LanguageSpec describes a supported vernacular voice/chat language.
+type LanguageSpec struct {
+	Code         string `json:"code"`
+	NameEn       string `json:"name_en"`
+	NativeName   string `json:"native_name"`
+	SpeechLocale string `json:"speech_locale"`
+	SamplePrompt string `json:"sample_prompt"`
+}
+
+// DocumentLineupItem represents one slot in the citizen's optional/required Document Vault lineup.
+type DocumentLineupItem struct {
+	DocType             string           `json:"doc_type"`
+	LabelEn             string           `json:"label_en"`
+	LabelHi             string           `json:"label_hi"`
+	Category            string           `json:"category"` // "core_identity" | "household_eligibility" | "optional_supporting"
+	RequirementNoteEn   string           `json:"requirement_note_en"`
+	RequirementNoteHi   string           `json:"requirement_note_hi"`
+	ApplicableSchemes   []string         `json:"applicable_schemes"`
+	IsOptionalByDefault bool             `json:"is_optional_by_default"`
+	Status              string           `json:"status"` // "missing" | "pending_verify" | "verified"
+	Document            *CitizenDocument `json:"document,omitempty"`
+}
+
+// MissingDocumentPrompt tells the citizen/frontend which required document for a target
+// scheme is not yet in the Document Vault and offers an immediate upload prompt.
+type MissingDocumentPrompt struct {
+	DocType         string `json:"doc_type"`
+	LabelEn         string `json:"label_en"`
+	LabelHi         string `json:"label_hi"`
+	LabelLocalized  string `json:"label_localized"`
+	SchemeSlug      string `json:"scheme_slug"`
+	Required        bool   `json:"required"`
+	ReasonEn        string `json:"reason_en"`
+	ReasonLocalized string `json:"reason_localized"`
+}
+
+// FollowUpQuestion represents a concise vernacular clarification question.
 type FollowUpQuestion struct {
-	FieldKey   string `json:"field_key"`
-	QuestionHi string `json:"question_hi"`
-	QuestionEn string `json:"question_en"`
-	AnswerType string `json:"answer_type"` // "boolean" | "string" | "number"
+	FieldKey          string `json:"field_key"`
+	QuestionHi        string `json:"question_hi"`
+	QuestionEn        string `json:"question_en"`
+	QuestionLocalized string `json:"question_localized,omitempty"`
+	AnswerType        string `json:"answer_type"` // "boolean" | "string" | "number"
 }
 
 // MatchedSchemeResult summarizes eligibility + vault readiness for a matched scheme.
@@ -184,15 +221,19 @@ type MatchedSchemeResult struct {
 
 // VoiceTurnResponse is the frozen response contract for /voice/turn and /voice/turn-audio.
 type VoiceTurnResponse struct {
-	ConversationID    string                `json:"conversation_id"`
-	TranscribedText   string                `json:"transcribed_text,omitempty"`
-	Intent            string                `json:"intent"`
-	ReplyHi           string                `json:"reply_hi"`
-	ReplyEn           string                `json:"reply_en"`
-	SpeechText        string                `json:"speech_text"`
-	MatchedSchemes    []MatchedSchemeResult `json:"matched_schemes"`
-	FollowUpQuestions []FollowUpQuestion    `json:"follow_up_questions"`
-	ApplicationDraft  *Application          `json:"application_draft"`
+	ConversationID         string                  `json:"conversation_id"`
+	TranscribedText        string                  `json:"transcribed_text,omitempty"`
+	Language               string                  `json:"language"`
+	LanguageLabel          string                  `json:"language_label,omitempty"`
+	Intent                 string                  `json:"intent"`
+	ReplyLocalized         string                  `json:"reply_localized"`
+	ReplyHi                string                  `json:"reply_hi"`
+	ReplyEn                string                  `json:"reply_en"`
+	SpeechText             string                  `json:"speech_text"`
+	MatchedSchemes         []MatchedSchemeResult   `json:"matched_schemes"`
+	FollowUpQuestions      []FollowUpQuestion      `json:"follow_up_questions"`
+	MissingDocumentPrompts []MissingDocumentPrompt `json:"missing_document_prompts"`
+	ApplicationDraft       *Application            `json:"application_draft"`
 }
 
 // RejectionRisk represents a pre-submission validation issue caught before portal submission.

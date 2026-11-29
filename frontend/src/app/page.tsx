@@ -8,7 +8,9 @@ import type {
   CitizenSummary,
   CSCDashboardResponse,
   DemoRole,
+  DocumentLineupItem,
   HealthResponse,
+  LanguageSpec,
   Scheme,
   SchemeChunk,
   ValidationWarning,
@@ -19,10 +21,10 @@ type TabKey = "voice" | "vault" | "form" | "csc" | "rag";
 
 interface ChatMessage {
   role: "user" | "assistant";
-  hi: string;
+  primary: string;
   en?: string;
   speechText?: string;
-  intent?: string;
+  langLabel?: string;
 }
 
 interface SpeechRecognitionInstance {
@@ -43,25 +45,30 @@ export default function JanSahayakWorkbench() {
   const [errorBanner, setErrorBanner] = useState<string>("");
   const [statusBanner, setStatusBanner] = useState<string>("");
 
+  const [languages, setLanguages] = useState<LanguageSpec[]>([]);
   const [citizens, setCitizens] = useState<CitizenSummary[]>([]);
   const [selectedCitizenId, setSelectedCitizenId] = useState<string>("");
   const [schemes, setSchemes] = useState<Scheme[]>([]);
 
-  // Vault state
+  // Vault & Document Lineup state
   const [documents, setDocuments] = useState<CitizenDocument[]>([]);
+  const [lineup, setLineup] = useState<DocumentLineupItem[]>([]);
   const [vaultWarnings, setVaultWarnings] = useState<ValidationWarning[]>([]);
   const [uploadFile, setUploadFile] = useState<File | null>(null);
   const [docTypeHint, setDocTypeHint] = useState<string>("auto");
-  const [autoVerifyUpload, setAutoVerifyUpload] = useState<boolean>(false);
+  const [autoVerifyUpload, setAutoVerifyUpload] = useState<boolean>(true);
   const [busy, setBusy] = useState<boolean>(false);
+
+  // In-chat missing document upload files keyed by doc_type
+  const [inChatFiles, setInChatFiles] = useState<Record<string, File | null>>({});
 
   // New citizen quick creator
   const [newCitizenName, setNewCitizenName] = useState("");
   const [newCitizenState, setNewCitizenState] = useState("MP");
   const [newCitizenDistrict, setNewCitizenDistrict] = useState("Sehore");
 
-  // Voice copilot state
-  const [lang, setLang] = useState<"hi-IN" | "en-IN">("hi-IN");
+  // Multilingual Voice copilot state
+  const [lang, setLang] = useState<string>("hi-IN");
   const [transcriptInput, setTranscriptInput] = useState("");
   const [conversationId, setConversationId] = useState<string | undefined>(undefined);
   const [chatHistory, setChatHistory] = useState<ChatMessage[]>([]);
@@ -88,6 +95,7 @@ export default function JanSahayakWorkbench() {
   const [ragChunks, setRagChunks] = useState<SchemeChunk[]>([]);
 
   const selectedCitizen = citizens.find((c) => c.id === selectedCitizenId) || null;
+  const activeLanguage = languages.find((l) => l.code === lang);
 
   const notifyError = (err: unknown) => {
     setErrorBanner(err instanceof Error ? err.message : String(err));
@@ -96,14 +104,16 @@ export default function JanSahayakWorkbench() {
   const loadBaseData = useCallback(async (activeRole: DemoRole) => {
     try {
       setErrorBanner("");
-      const [h, sc, ct] = await Promise.all([
+      const [h, sc, ct, lg] = await Promise.all([
         api.getHealth(),
         api.listSchemes(activeRole),
         api.listCitizens(activeRole),
+        api.listLanguages(activeRole),
       ]);
       setHealth(h);
       setSchemes(sc.schemes || []);
       setCitizens(ct.citizens || []);
+      setLanguages(lg.languages || []);
       if (ct.citizens?.length > 0) {
         setSelectedCitizenId((prev) =>
           ct.citizens.some((c) => c.id === prev) ? prev : ct.citizens[0].id
@@ -120,11 +130,13 @@ export default function JanSahayakWorkbench() {
     async (activeRole: DemoRole, citizenId: string) => {
       if (!citizenId) return;
       try {
-        const [docsRes, appsRes] = await Promise.all([
+        const [docsRes, lineupRes, appsRes] = await Promise.all([
           api.listDocuments(activeRole, citizenId),
+          api.getCitizenLineup(activeRole, citizenId),
           api.listApplications(activeRole, citizenId),
         ]);
         setDocuments(docsRes.documents || []);
+        setLineup(lineupRes.lineup || []);
         setVaultWarnings(docsRes.vault_warnings || []);
         setApplications(appsRes.applications || []);
         if (appsRes.applications?.length > 0) {
@@ -148,6 +160,7 @@ export default function JanSahayakWorkbench() {
       setConversationId(undefined);
       setChatHistory([]);
       setLastVoiceResp(null);
+      setInChatFiles({});
       void loadCitizenDetails(role, selectedCitizenId);
     }
   }, [role, selectedCitizenId, loadCitizenDetails]);
@@ -193,7 +206,7 @@ export default function JanSahayakWorkbench() {
     setBusy(true);
     setErrorBanner("");
     try {
-      setChatHistory((prev) => [...prev, { role: "user", hi: text }]);
+      setChatHistory((prev) => [...prev, { role: "user", primary: text }]);
       setTranscriptInput("");
       const resp = await api.voiceTurn(role, {
         citizen_id: selectedCitizenId,
@@ -207,16 +220,35 @@ export default function JanSahayakWorkbench() {
         ...prev,
         {
           role: "assistant",
-          hi: resp.reply_hi,
+          primary: resp.reply_localized || resp.reply_hi,
           en: resp.reply_en,
           speechText: resp.speech_text,
-          intent: resp.intent,
+          langLabel: resp.language_label || resp.language,
         },
       ]);
       if (resp.application_draft) {
         setActiveApp(resp.application_draft);
         await loadCitizenDetails(role, selectedCitizenId);
       }
+    } catch (err) {
+      notifyError(err);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleUploadMissingDocInChat = async (docType: string) => {
+    const file = inChatFiles[docType];
+    if (!file || !selectedCitizenId) return;
+    setBusy(true);
+    setErrorBanner("");
+    try {
+      await api.uploadDocument(role, selectedCitizenId, file, docType, true);
+      setInChatFiles((prev) => ({ ...prev, [docType]: null }));
+      await loadCitizenDetails(role, selectedCitizenId);
+      await loadBaseData(role);
+      setStatusBanner(`Uploaded & OCR-extracted ${docType}. Re-checking eligibility now...`);
+      await handleSendVoiceTurn(`I uploaded my ${docType}, please check and auto-fill now`);
     } catch (err) {
       notifyError(err);
     } finally {
@@ -232,12 +264,12 @@ export default function JanSahayakWorkbench() {
     const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
     if (!SR) {
       setErrorBanner(
-        "Web Speech API not supported in this browser; use the Record Audio Fallback button or type below."
+        "Web Speech API not supported in this browser; use Record Audio Fallback or type below."
       );
       return;
     }
     const rec = new SR();
-    rec.lang = lang;
+    rec.lang = activeLanguage?.speech_locale || lang;
     rec.interimResults = false;
     rec.maxAlternatives = 1;
     setListening(true);
@@ -284,13 +316,13 @@ export default function JanSahayakWorkbench() {
           setLastVoiceResp(resp);
           setChatHistory((prev) => [
             ...prev,
-            { role: "user", hi: resp.transcribed_text || "[Audio Clip]" },
+            { role: "user", primary: resp.transcribed_text || "[Audio Clip]" },
             {
               role: "assistant",
-              hi: resp.reply_hi,
+              primary: resp.reply_localized || resp.reply_hi,
               en: resp.reply_en,
               speechText: resp.speech_text,
-              intent: resp.intent,
+              langLabel: resp.language_label || resp.language,
             },
           ]);
           if (resp.application_draft) {
@@ -311,21 +343,15 @@ export default function JanSahayakWorkbench() {
     }
   };
 
-  const handleUploadDoc = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!uploadFile || !selectedCitizenId) return;
+  const uploadSingleDoc = async (file: File, hint: string, verifyNow: boolean) => {
+    if (!selectedCitizenId) return;
     setBusy(true);
     setErrorBanner("");
     try {
-      await api.uploadDocument(
-        role,
-        selectedCitizenId,
-        uploadFile,
-        docTypeHint,
-        autoVerifyUpload
+      const res = await api.uploadDocument(role, selectedCitizenId, file, hint, verifyNow);
+      setStatusBanner(
+        `Extracted '${res.document.doc_type}' via OCR (${Object.keys(res.document.extracted_data || {}).length} fields).`
       );
-      setUploadFile(null);
-      setStatusBanner("Document uploaded, OCR extracted, and saved to Vault.");
       await loadCitizenDetails(role, selectedCitizenId);
       await loadBaseData(role);
     } catch (err) {
@@ -333,6 +359,13 @@ export default function JanSahayakWorkbench() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const handleUploadDoc = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!uploadFile) return;
+    await uploadSingleDoc(uploadFile, docTypeHint, autoVerifyUpload);
+    setUploadFile(null);
   };
 
   const handleCreateCitizen = async (e: React.FormEvent) => {
@@ -414,9 +447,15 @@ export default function JanSahayakWorkbench() {
       for (const [k, v] of Object.entries(editedFields)) {
         if (v === "true") coerced[k] = true;
         else if (v === "false") coerced[k] = false;
-        else if (v !== "" && !Number.isNaN(Number(v)) && (k.includes("income") || k.includes("amount") || k.includes("area") || k.includes("count")))
+        else if (
+          v !== "" &&
+          !Number.isNaN(Number(v)) &&
+          (k.includes("income") || k.includes("amount") || k.includes("area") || k.includes("count"))
+        ) {
           coerced[k] = Number(v);
-        else coerced[k] = v;
+        } else {
+          coerced[k] = v;
+        }
       }
       const res = await api.updateApplication(role, activeApp.id, coerced);
       setActiveApp(res.application);
@@ -437,9 +476,7 @@ export default function JanSahayakWorkbench() {
       const res = await api.submitApplication(role, activeApp.id, ackMediumRisk);
       setActiveApp(res.application);
       await loadCitizenDetails(role, selectedCitizenId);
-      setStatusBanner(
-        `Submitted! Tracking Reference: ${res.application.tracking_ref}`
-      );
+      setStatusBanner(`Submitted! Tracking Reference: ${res.application.tracking_ref}`);
     } catch (err) {
       notifyError(err);
     } finally {
@@ -506,7 +543,7 @@ export default function JanSahayakWorkbench() {
         <div className="brand">
           <h1>JanSahayak • जनसहायक</h1>
           <p>
-            Pre-Uploaded Document Vault • Vernacular RAG Copilot • Zero-Typing Autofill & CSC Batch Mode
+            11-Language Vernacular Voice Copilot • Optional Document Line-Up + OCR • Missing-Doc In-Chat Prompts
           </p>
         </div>
 
@@ -520,10 +557,7 @@ export default function JanSahayakWorkbench() {
 
           <div>
             <label>Active Role</label>
-            <select
-              value={role}
-              onChange={(e) => setRole(e.target.value as DemoRole)}
-            >
+            <select value={role} onChange={(e) => setRole(e.target.value as DemoRole)}>
               <option value="csc_operator">CSC / Jan Seva Operator</option>
               <option value="citizen">Citizen Self-Service (Ramesh)</option>
             </select>
@@ -559,10 +593,10 @@ export default function JanSahayakWorkbench() {
       {/* Navigation Tabs */}
       <nav className="tabs">
         <button className={`tab ${tab === "voice" ? "active" : ""}`} onClick={() => setTab("voice")}>
-          1. Voice Copilot & RAG
+          1. Multilingual Voice Copilot
         </button>
         <button className={`tab ${tab === "vault" ? "active" : ""}`} onClick={() => setTab("vault")}>
-          2. Document Vault ({documents.length})
+          2. Document Line-Up & OCR Vault ({documents.length})
         </button>
         <button className={`tab ${tab === "form" ? "active" : ""}`} onClick={() => setTab("form")}>
           3. Form Preview & PDF ({applications.length})
@@ -575,25 +609,35 @@ export default function JanSahayakWorkbench() {
         </button>
       </nav>
 
-      {/* TAB 1: VOICE COPILOT */}
+      {/* TAB 1: MULTILINGUAL VOICE COPILOT */}
       {tab === "voice" && (
         <div className="grid-2">
           <div className="card">
-            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <h2>Conversational Voice Assistant</h2>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+              <h2 style={{ margin: 0 }}>Multilingual Voice Copilot</h2>
               <select
-                style={{ width: "auto" }}
+                style={{ width: "auto", minWidth: 190 }}
                 value={lang}
-                onChange={(e) => setLang(e.target.value as "hi-IN" | "en-IN")}
+                onChange={(e) => setLang(e.target.value)}
               >
-                <option value="hi-IN">Hindi (hi-IN)</option>
-                <option value="en-IN">English (en-IN)</option>
+                {languages.length > 0 ? (
+                  languages.map((l) => (
+                    <option key={l.code} value={l.code}>
+                      {l.native_name} ({l.name_en})
+                    </option>
+                  ))
+                ) : (
+                  <>
+                    <option value="hi-IN">हिन्दी (Hindi)</option>
+                    <option value="en-IN">English</option>
+                  </>
+                )}
               </select>
             </div>
 
             {selectedCitizen && (
-              <p style={{ fontSize: "0.86rem", color: "var(--muted)" }}>
-                Vault pre-loaded for <strong>{selectedCitizen.full_name}</strong>:{" "}
+              <p style={{ fontSize: "0.86rem", color: "var(--muted)", marginTop: 8 }}>
+                Pre-loaded Vault for <strong>{selectedCitizen.full_name}</strong>:{" "}
                 {selectedCitizen.uploaded_doc_types.length > 0
                   ? selectedCitizen.uploaded_doc_types.join(", ")
                   : "No docs yet"}
@@ -601,11 +645,25 @@ export default function JanSahayakWorkbench() {
             )}
 
             <div className="chip-row">
+              {activeLanguage && (
+                <button
+                  className="chip"
+                  onClick={() => handleSendVoiceTurn(activeLanguage.sample_prompt)}
+                >
+                  [{activeLanguage.native_name}] &ldquo;{activeLanguage.sample_prompt}&rdquo;
+                </button>
+              )}
               <button
                 className="chip"
-                onClick={() => handleSendVoiceTurn("PM-KISAN ke liye apply kar do")}
+                onClick={() => handleSendVoiceTurn("Ayushman Bharat ke liye apply kar do")}
               >
-                &ldquo;PM-KISAN ke liye apply kar do&rdquo;
+                Test Missing Doc: &ldquo;Ayushman Bharat apply&rdquo;
+              </button>
+              <button
+                className="chip"
+                onClick={() => handleSendVoiceTurn("Ladli Behna ke liye apply kar do")}
+              >
+                Test Samagra Missing: &ldquo;Ladli Behna apply&rdquo;
               </button>
               <button
                 className="chip"
@@ -613,32 +671,23 @@ export default function JanSahayakWorkbench() {
               >
                 &ldquo;Nahi, koi sarkari naukri nahi hai&rdquo;
               </button>
-              <button
-                className="chip"
-                onClick={() => handleSendVoiceTurn("Mere liye kaunsi sarkari yojana hai?")}
-              >
-                &ldquo;Mere liye kaunsi yojana hai?&rdquo;
-              </button>
-              <button
-                className="chip"
-                onClick={() => handleSendVoiceTurn("Haan submit kar do")}
-              >
-                &ldquo;Haan submit kar do&rdquo;
-              </button>
             </div>
 
             <div className="chat-box">
               {chatHistory.length === 0 && (
                 <div style={{ color: "var(--muted)", fontSize: "0.88rem" }}>
-                  Speak or click a quick Hindi command above. JanSahayak checks your pre-uploaded Document Vault first so it never asks for uploaded docs again!
+                  Choose any of the 11 Indian languages above and speak or type. JanSahayak uses your pre-uploaded Document Vault first and explicitly prompts you to upload only if a required document is missing.
                 </div>
               )}
               {chatHistory.map((m, idx) => (
                 <div key={idx} className={`msg ${m.role === "user" ? "msg-user" : "msg-bot"}`}>
                   <div>
-                    <strong>{m.role === "user" ? "Citizen" : "JanSahayak"}:</strong> {m.hi}
+                    <strong>
+                      {m.role === "user" ? "Citizen" : `JanSahayak${m.langLabel ? ` (${m.langLabel})` : ""}`}:
+                    </strong>{" "}
+                    {m.primary}
                   </div>
-                  {m.en && (
+                  {m.en && m.en !== m.primary && (
                     <div style={{ fontSize: "0.82rem", color: "var(--muted)", marginTop: 4 }}>
                       {m.en}
                     </div>
@@ -649,7 +698,7 @@ export default function JanSahayakWorkbench() {
                       style={{ marginTop: 6, padding: "4px 9px", fontSize: "0.76rem" }}
                       onClick={() => speakText(m.speechText!)}
                     >
-                      Play Voice (TTS)
+                      Play Voice ({lang})
                     </button>
                   )}
                 </div>
@@ -658,7 +707,7 @@ export default function JanSahayakWorkbench() {
 
             <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
               <button className="btn btn-primary" onClick={startWebSpeech} disabled={busy || listening}>
-                {listening ? "Listening..." : "Speak (Web Speech)"}
+                {listening ? "Listening..." : `Speak (${activeLanguage?.native_name || lang})`}
               </button>
               <button
                 className={`btn ${recordingAudio ? "btn-danger" : ""}`}
@@ -678,7 +727,7 @@ export default function JanSahayakWorkbench() {
             >
               <input
                 type="text"
-                placeholder="Speak or type in Hindi / Hinglish / English..."
+                placeholder={`Speak or type in ${activeLanguage?.name_en || "Hindi / Regional"}...`}
                 value={transcriptInput}
                 onChange={(e) => setTranscriptInput(e.target.value)}
               />
@@ -689,11 +738,55 @@ export default function JanSahayakWorkbench() {
           </div>
 
           <div className="card">
-            <h2>RAG Eligibility & Vault Match</h2>
+            <h2>RAG Eligibility, Missing Docs & Autofill</h2>
             {!lastVoiceResp && (
               <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
-                Send a voice command to inspect matched schemes, satisfied vault documents, citations from official guidelines, and auto-filled drafts.
+                Send a voice turn to inspect matched schemes, satisfied vault documents, missing-document upload prompts, and citations.
               </p>
+            )}
+
+            {/* Direct In-Chat Missing Document Upload Cards */}
+            {lastVoiceResp?.missing_document_prompts && lastVoiceResp.missing_document_prompts.length > 0 && (
+              <div className="alert alert-high" style={{ marginBottom: 14 }}>
+                <strong>Missing Required Document(s) — Upload Right Here:</strong>
+                {lastVoiceResp.missing_document_prompts.map((mp) => (
+                  <div
+                    key={mp.doc_type}
+                    style={{
+                      background: "#fff",
+                      border: "1px solid var(--danger-border)",
+                      borderRadius: 10,
+                      padding: 10,
+                      marginTop: 8,
+                    }}
+                  >
+                    <div style={{ fontWeight: 700, color: "var(--text)" }}>
+                      {mp.label_localized} ({mp.label_en})
+                    </div>
+                    <div style={{ fontSize: "0.82rem", color: "var(--muted)", marginBottom: 8 }}>
+                      {mp.reason_localized || mp.reason_en}
+                    </div>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center" }}>
+                      <input
+                        type="file"
+                        onChange={(e) =>
+                          setInChatFiles((prev) => ({
+                            ...prev,
+                            [mp.doc_type]: e.target.files?.[0] || null,
+                          }))
+                        }
+                      />
+                      <button
+                        className="btn btn-primary"
+                        disabled={busy || !inChatFiles[mp.doc_type]}
+                        onClick={() => void handleUploadMissingDocInChat(mp.doc_type)}
+                      >
+                        Upload {mp.label_en} (OCR) & Re-Check
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
             )}
 
             {lastVoiceResp?.follow_up_questions && lastVoiceResp.follow_up_questions.length > 0 && (
@@ -702,7 +795,8 @@ export default function JanSahayakWorkbench() {
                 <ul style={{ margin: "6px 0 0 18px", padding: 0 }}>
                   {lastVoiceResp.follow_up_questions.map((q) => (
                     <li key={q.field_key}>
-                      {q.question_hi} <span style={{ color: "var(--muted)" }}>({q.question_en})</span>
+                      {q.question_localized || q.question_hi}{" "}
+                      <span style={{ color: "var(--muted)" }}>({q.question_en})</span>
                     </li>
                   ))}
                 </ul>
@@ -759,7 +853,7 @@ export default function JanSahayakWorkbench() {
 
             {lastVoiceResp?.application_draft && (
               <div className="alert alert-ok">
-                <strong>Form Auto-Filled Automatically!</strong> Status:{" "}
+                <strong>Form Auto-Filled!</strong> Status:{" "}
                 <span className="pill pill-ok">{lastVoiceResp.application_draft.status}</span>
                 <div style={{ marginTop: 8 }}>
                   <button className="btn btn-primary" onClick={() => setTab("form")}>
@@ -772,127 +866,188 @@ export default function JanSahayakWorkbench() {
         </div>
       )}
 
-      {/* TAB 2: DOCUMENT VAULT */}
+      {/* TAB 2: DOCUMENT LINE-UP & OCR VAULT */}
       {tab === "vault" && (
-        <div className="grid-2">
-          <div className="card">
-            <h2>Upload Document to Citizen Vault</h2>
-            <p style={{ fontSize: "0.85rem", color: "var(--muted)" }}>
-              Upload Aadhaar, Bank Passbook, Land Record, or Income Certificate once. OCR extracts structured fields, masks Aadhaar numbers, and detects mismatches/expiry.
-            </p>
-            <form onSubmit={handleUploadDoc}>
-              <div style={{ marginBottom: 10 }}>
-                <label>Document File (Image, PDF, or text test doc)</label>
-                <input
-                  type="file"
-                  onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
-                />
-              </div>
-              <div style={{ marginBottom: 10 }}>
-                <label>Document Type Hint</label>
-                <select value={docTypeHint} onChange={(e) => setDocTypeHint(e.target.value)}>
-                  <option value="auto">Auto-detect via OCR</option>
-                  <option value="aadhaar">Aadhaar Card</option>
-                  <option value="bank_passbook">Bank Passbook</option>
-                  <option value="land_record">Land Record (Khatauni / 7-12)</option>
-                  <option value="income_certificate">Income Certificate</option>
-                  <option value="caste_certificate">Caste Certificate</option>
-                  <option value="ration_card">Ration Card</option>
-                  <option value="pan">PAN Card</option>
-                </select>
-              </div>
-              <label style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
-                <input
-                  type="checkbox"
-                  checked={autoVerifyUpload}
-                  onChange={(e) => setAutoVerifyUpload(e.target.checked)}
-                />
-                Auto-verify & merge into Citizen Profile immediately
-              </label>
-              <button className="btn btn-primary" type="submit" disabled={busy || !uploadFile}>
-                Upload & Extract OCR
-              </button>
-            </form>
-
-            <hr style={{ margin: "20px 0", borderColor: "var(--border)" }} />
-            <h3>Create New Citizen Profile</h3>
-            <form onSubmit={handleCreateCitizen}>
-              <div style={{ marginBottom: 8 }}>
-                <label>Full Name</label>
-                <input
-                  type="text"
-                  placeholder="e.g., Kavita Sharma"
-                  value={newCitizenName}
-                  onChange={(e) => setNewCitizenName(e.target.value)}
-                />
-              </div>
-              <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
-                <div style={{ flex: 1 }}>
-                  <label>State Code</label>
-                  <input
-                    type="text"
-                    value={newCitizenState}
-                    onChange={(e) => setNewCitizenState(e.target.value)}
-                  />
-                </div>
-                <div style={{ flex: 1 }}>
-                  <label>District</label>
-                  <input
-                    type="text"
-                    value={newCitizenDistrict}
-                    onChange={(e) => setNewCitizenDistrict(e.target.value)}
-                  />
-                </div>
-              </div>
-              <button className="btn" type="submit" disabled={busy || !newCitizenName.trim()}>
-                + Create Citizen
-              </button>
-            </form>
+        <div>
+          <div className="alert alert-ok">
+            <strong>Document Line-Up (Upload Only What You Have):</strong> Core IDs + optional certificates (Caste Certificate if applicable, Ration Card, Samagra ID, Land Record, PAN). It is <strong>not necessary to upload everything</strong> upfront—when you speak to JanSahayak, it will automatically prompt you only if a chosen scheme needs a missing document.
           </div>
 
-          <div className="card">
-            <h2>Saved Vault Documents ({documents.length})</h2>
-            {vaultWarnings.map((w, i) => (
-              <div key={i} className={`alert ${w.severity === "HIGH" ? "alert-high" : "alert-med"}`}>
-                <strong>[{w.severity}] {w.code}:</strong> {w.message_en}
-                <div style={{ fontSize: "0.82rem", marginTop: 2 }}>{w.message_hi}</div>
-              </div>
-            ))}
-
-            {documents.map((doc) => (
-              <div key={doc.id} className="card" style={{ background: "var(--surface-alt)", marginBottom: 12 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                  <strong>
-                    {doc.doc_type.toUpperCase()} — {doc.original_filename}
-                  </strong>
-                  <span className={doc.is_verified_by_user ? "pill pill-ok" : "pill pill-med"}>
-                    {doc.is_verified_by_user ? "Verified" : "Pending Confirm"}
-                  </span>
-                </div>
-                <div style={{ fontSize: "0.8rem", color: "var(--muted)", marginTop: 4 }}>
-                  Quality: {doc.image_quality} {doc.expires_at ? `• Expires: ${doc.expires_at}` : ""}
-                </div>
-                <pre className="json">{JSON.stringify(doc.extracted_data, null, 2)}</pre>
-                <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                  {!doc.is_verified_by_user && (
-                    <button
-                      className="btn btn-accent"
-                      onClick={() => handleVerifyDoc(doc.id, true)}
-                      disabled={busy}
+          <div className="grid-2">
+            <div className="card">
+              <h2>Document Line-Up Checklist</h2>
+              {lineup.map((item) => (
+                <div
+                  key={item.doc_type}
+                  className="card"
+                  style={{ background: "var(--surface-alt)", marginBottom: 10, padding: 12 }}
+                >
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                    <div>
+                      <strong>
+                        {item.label_en} ({item.label_hi})
+                      </strong>
+                      <span className="pill" style={{ marginLeft: 8 }}>
+                        {item.is_optional_by_default ? "Optional / If Applicable" : "Core"}
+                      </span>
+                    </div>
+                    <span
+                      className={
+                        item.status === "verified"
+                          ? "pill pill-ok"
+                          : item.status === "pending_verify"
+                          ? "pill pill-med"
+                          : "pill"
+                      }
                     >
-                      Confirm & Merge to Profile
-                    </button>
-                  )}
-                  <button
-                    className="btn btn-danger"
-                    onClick={() => handleDeleteDoc(doc.id)}
-                    disabled={busy}
-                  >
-                    Delete
-                  </button>
+                      {item.status === "verified"
+                        ? "Uploaded & Verified"
+                        : item.status === "pending_verify"
+                        ? "Needs Confirm"
+                        : "Not Uploaded"}
+                    </span>
+                  </div>
+                  <div style={{ fontSize: "0.8rem", color: "var(--muted)", margin: "4px 0 8px" }}>
+                    {item.requirement_note_en}
+                    {item.applicable_schemes?.length > 0 && (
+                      <span> • Schemes: {item.applicable_schemes.join(", ")}</span>
+                    )}
+                  </div>
+                  <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                    <input
+                      type="file"
+                      accept="image/*,.pdf,.txt,.json"
+                      disabled={busy}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void uploadSingleDoc(f, item.doc_type, true);
+                      }}
+                    />
+                  </div>
                 </div>
+              ))}
+            </div>
+
+            <div>
+              <div className="card">
+                <h2>Quick Auto-Detect OCR Upload</h2>
+                <p style={{ fontSize: "0.84rem", color: "var(--muted)" }}>
+                  Supports images (<code>.png</code>, <code>.jpg</code> via Gemini Vision or Windows OCR), PDFs, and text documents. Aadhaar numbers are masked automatically.
+                </p>
+                <form onSubmit={handleUploadDoc}>
+                  <div style={{ marginBottom: 10 }}>
+                    <label>Select Document File</label>
+                    <input
+                      type="file"
+                      accept="image/*,.pdf,.txt,.json"
+                      onChange={(e) => setUploadFile(e.target.files?.[0] || null)}
+                    />
+                  </div>
+                  <div style={{ marginBottom: 10 }}>
+                    <label>Document Type</label>
+                    <select value={docTypeHint} onChange={(e) => setDocTypeHint(e.target.value)}>
+                      <option value="auto">Auto-detect via OCR</option>
+                      {lineup.map((l) => (
+                        <option key={l.doc_type} value={l.doc_type}>
+                          {l.label_en} ({l.doc_type})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <label style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={autoVerifyUpload}
+                      onChange={(e) => setAutoVerifyUpload(e.target.checked)}
+                    />
+                    Auto-verify & merge OCR fields into Citizen Profile
+                  </label>
+                  <button className="btn btn-primary" type="submit" disabled={busy || !uploadFile}>
+                    Upload & Extract via OCR
+                  </button>
+                </form>
+
+                <hr style={{ margin: "18px 0", borderColor: "var(--border)" }} />
+                <h3>Create New Citizen Profile</h3>
+                <form onSubmit={handleCreateCitizen}>
+                  <div style={{ marginBottom: 8 }}>
+                    <label>Full Name</label>
+                    <input
+                      type="text"
+                      placeholder="e.g., Kavita Sharma"
+                      value={newCitizenName}
+                      onChange={(e) => setNewCitizenName(e.target.value)}
+                    />
+                  </div>
+                  <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+                    <div style={{ flex: 1 }}>
+                      <label>State Code</label>
+                      <input
+                        type="text"
+                        value={newCitizenState}
+                        onChange={(e) => setNewCitizenState(e.target.value)}
+                      />
+                    </div>
+                    <div style={{ flex: 1 }}>
+                      <label>District</label>
+                      <input
+                        type="text"
+                        value={newCitizenDistrict}
+                        onChange={(e) => setNewCitizenDistrict(e.target.value)}
+                      />
+                    </div>
+                  </div>
+                  <button className="btn" type="submit" disabled={busy || !newCitizenName.trim()}>
+                    + Create Citizen
+                  </button>
+                </form>
               </div>
-            ))}
+
+              <div className="card">
+                <h2>Extracted Vault Documents ({documents.length})</h2>
+                {vaultWarnings.map((w, i) => (
+                  <div key={i} className={`alert ${w.severity === "HIGH" ? "alert-high" : "alert-med"}`}>
+                    <strong>[{w.severity}] {w.code}:</strong> {w.message_en}
+                    <div style={{ fontSize: "0.82rem", marginTop: 2 }}>{w.message_hi}</div>
+                  </div>
+                ))}
+
+                {documents.map((doc) => (
+                  <div key={doc.id} className="card" style={{ background: "var(--surface-alt)", marginBottom: 12 }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                      <strong>
+                        {doc.doc_type.toUpperCase()} — {doc.original_filename}
+                      </strong>
+                      <span className={doc.is_verified_by_user ? "pill pill-ok" : "pill pill-med"}>
+                        {doc.is_verified_by_user ? "Verified" : "Pending Confirm"}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: "0.8rem", color: "var(--muted)", marginTop: 4 }}>
+                      Quality: {doc.image_quality} {doc.expires_at ? `• Expires: ${doc.expires_at}` : ""}
+                    </div>
+                    <pre className="json">{JSON.stringify(doc.extracted_data, null, 2)}</pre>
+                    <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+                      {!doc.is_verified_by_user && (
+                        <button
+                          className="btn btn-accent"
+                          onClick={() => handleVerifyDoc(doc.id, true)}
+                          disabled={busy}
+                        >
+                          Confirm & Merge to Profile
+                        </button>
+                      )}
+                      <button
+                        className="btn btn-danger"
+                        onClick={() => handleDeleteDoc(doc.id)}
+                        disabled={busy}
+                      >
+                        Delete
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         </div>
       )}
@@ -1072,7 +1227,10 @@ export default function JanSahayakWorkbench() {
 
               <div className="card">
                 <h2>Concurrent CSC Batch Document Upload (Go errgroup)</h2>
-                <form onSubmit={handleBatchUpload} style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}>
+                <form
+                  onSubmit={handleBatchUpload}
+                  style={{ display: "flex", flexWrap: "wrap", gap: 10, alignItems: "center" }}
+                >
                   <input
                     type="file"
                     multiple
@@ -1086,7 +1244,11 @@ export default function JanSahayakWorkbench() {
                     Upload {batchFiles.length} Files in Parallel ({selectedCitizen?.full_name})
                   </button>
                 </form>
-                {batchMessage && <div className="alert alert-ok" style={{ marginTop: 10 }}>{batchMessage}</div>}
+                {batchMessage && (
+                  <div className="alert alert-ok" style={{ marginTop: 10 }}>
+                    {batchMessage}
+                  </div>
+                )}
               </div>
 
               <div className="card">
@@ -1121,7 +1283,10 @@ export default function JanSahayakWorkbench() {
                         <td>
                           <span className={riskPillClass(row.risk_level)}>{row.risk_level}</span>
                           {row.warnings?.map((w, idx) => (
-                            <div key={idx} style={{ fontSize: "0.76rem", color: "var(--danger-text)", marginTop: 4 }}>
+                            <div
+                              key={idx}
+                              style={{ fontSize: "0.76rem", color: "var(--danger-text)", marginTop: 4 }}
+                            >
                               • {w.code}: {w.message_en}
                             </div>
                           ))}
@@ -1156,7 +1321,7 @@ export default function JanSahayakWorkbench() {
               type="text"
               value={ragQuery}
               onChange={(e) => setRagQuery(e.target.value)}
-              placeholder="Search official schemes in Hindi, Hinglish, or English..."
+              placeholder="Search official schemes in Hindi, Marathi, Tamil, Telugu, Bengali, or English..."
             />
             <button className="btn btn-primary" type="submit" disabled={busy}>
               Search Vector Chunks

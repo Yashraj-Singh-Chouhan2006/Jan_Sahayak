@@ -10,11 +10,13 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/i18n"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/ocr"
 	"google.golang.org/genai"
 )
 
-// OCRExtractionResult holds structured fields returned by Gemini Vision OCR or demo fallback.
+// OCRExtractionResult holds structured fields returned by Gemini Vision OCR or local OCR fallback.
 type OCRExtractionResult struct {
 	DetectedDocType  string             `json:"detected_doc_type"`
 	ImageQuality     string             `json:"image_quality"`
@@ -53,6 +55,7 @@ type AgentPromptInput struct {
 type AgentLLMOutput struct {
 	Intent            string                       `json:"intent"`
 	TargetSchemeSlug  string                       `json:"target_scheme_slug"`
+	ReplyLocalized    string                       `json:"reply_localized"`
 	ReplyHi           string                       `json:"reply_hi"`
 	ReplyEn           string                       `json:"reply_en"`
 	SpeechText        string                       `json:"speech_text"`
@@ -122,11 +125,11 @@ func (g *LiveGeminiClient) EmbedText(ctx context.Context, text string) ([]float3
 }
 
 func (g *LiveGeminiClient) ExtractDocumentOCR(ctx context.Context, filename, mimeType string, data []byte, docTypeHint string) (*OCRExtractionResult, error) {
-	prompt := fmt.Sprintf(`You are an Indian government document OCR and verification engine.
+	prompt := fmt.Sprintf(`You are an Indian government document OCR and verification engine supporting English, Hindi, and all regional Indian languages.
 Analyze the uploaded document (filename: %q, hint: %q).
 Return ONLY valid JSON matching this schema:
 {
-  "detected_doc_type": "aadhaar|pan|bank_passbook|income_certificate|caste_certificate|land_record|ration_card|domicile_certificate|photo|other",
+  "detected_doc_type": "aadhaar|pan|bank_passbook|income_certificate|caste_certificate|land_record|ration_card|samagra_id|domicile_certificate|photo|other",
   "image_quality": "good|blurry|partially_cropped|unreadable",
   "quality_reason": "short explanation if not good",
   "issued_at": "YYYY-MM-DD or empty",
@@ -142,12 +145,13 @@ Return ONLY valid JSON matching this schema:
     "district": "...",
     "pincode": "...",
     "annual_income_inr": 0,
-    "caste_category": "General|OBC|SC|ST",
+    "caste_category": "General|OBC|SC|ST|EWS",
     "bank_name": "...",
     "account_number": "...",
     "ifsc_code": "...",
     "pan_number": "...",
     "ration_card_number": "...",
+    "samagra_id": "...",
     "khasra_number": "...",
     "land_area_hectares": 0.0
   },
@@ -189,7 +193,8 @@ Omit fields that do not apply to this document type.`, filename, docTypeHint)
 }
 
 func (g *LiveGeminiClient) TranscribeAudio(ctx context.Context, mimeType string, data []byte, languageHint string) (string, error) {
-	prompt := fmt.Sprintf("Transcribe this Indian citizen's spoken audio accurately in its original spoken language/script (%s, Hindi/Hinglish/English). Return ONLY the plain transcript text.", languageHint)
+	langSpec := i18n.NormalizeLanguage(languageHint)
+	prompt := fmt.Sprintf("Transcribe this Indian citizen's spoken audio accurately in its original spoken language/script (%s / %s, or Hinglish/English). Return ONLY the plain transcript text.", langSpec.NameEn, langSpec.NativeName)
 	parts := []*genai.Part{
 		genai.NewPartFromBytes(data, mimeType),
 		genai.NewPartFromText(prompt),
@@ -205,22 +210,27 @@ func (g *LiveGeminiClient) TranscribeAudio(ctx context.Context, mimeType string,
 }
 
 func (g *LiveGeminiClient) RunAgentTurn(ctx context.Context, input AgentPromptInput) (*AgentLLMOutput, error) {
+	langSpec := i18n.NormalizeLanguage(input.Language)
 	inputBytes, _ := json.Marshal(input)
-	prompt := fmt.Sprintf(`You are JanSahayak, a helpful vernacular Hindi/English welfare scheme copilot for Indian citizens and CSC operators.
+	prompt := fmt.Sprintf(`You are JanSahayak, a warm, clear multilingual welfare scheme copilot for Indian citizens and CSC operators.
+Target reply language: %s (%s / %s).
 
 CRITICAL RULES:
-1. Ground ALL scheme eligibility rules, benefits, and exclusions STRICTLY in the provided RetrievedChunks. Do NOT invent amounts or rules.
+1. Ground ALL scheme eligibility rules, benefits, and exclusions STRICTLY in RetrievedChunks and CandidateSchemes. Do NOT invent amounts or rules.
 2. Check Vault.UploadedDocTypes and Vault.ProfileData FIRST. NEVER ask the user to upload or repeat any document or field already present in the Vault!
-3. Only ask up to 3 concise follow-up questions (in plain Hindi + English) for eligibility criteria NOT already answered in Vault.ProfileData or CollectedAnswers.
-4. When intent is APPLY_SCHEME and required follow-up questions are answered (or none are missing), set should_autofill=true.
-5. When the user explicitly confirms submitting an already-drafted application, set intent="CONFIRM_SUBMIT" and should_submit=true.
-6. Return ONLY valid JSON matching AgentLLMOutput:
+3. If any document in the target scheme's required_docs is MISSING from Vault.UploadedDocTypes, explicitly tell the citizen in reply_localized (and speech_text) which exact document(s) are missing and offer to upload them now. List them in matched_schemes[].missing_docs.
+4. Only ask up to 3 concise follow-up questions for eligibility criteria NOT already answered in Vault.ProfileData or CollectedAnswers. Provide question_localized in %s.
+5. Write reply_localized and speech_text naturally in %s (%s), plus reply_hi (Hindi) and reply_en (English).
+6. When intent is APPLY_SCHEME and required follow-up questions are answered (or when pre-filling partial draft while awaiting missing docs), set should_autofill=true.
+7. When the user explicitly confirms submitting an already-ready draft, set intent="CONFIRM_SUBMIT" and should_submit=true.
+8. Return ONLY valid JSON matching AgentLLMOutput:
 {
   "intent": "DISCOVER|CHECK_ELIGIBILITY|APPLY_SCHEME|FOLLOWUP_ANSWER|CONFIRM_SUBMIT|GENERAL_HELP",
   "target_scheme_slug": "slug or empty",
-  "reply_hi": "Warm simple Hindi response",
-  "reply_en": "Clear English summary",
-  "speech_text": "Natural spoken Hindi summary for TTS",
+  "reply_localized": "Response in %s",
+  "reply_hi": "Hindi response",
+  "reply_en": "English summary",
+  "speech_text": "Natural spoken text in %s for TTS",
   "extracted_answers": {"field_key": true},
   "matched_schemes": [
     {
@@ -231,19 +241,20 @@ CRITICAL RULES:
       "benefit_summary_en": "...",
       "benefit_summary_hi": "...",
       "satisfied_docs_from_vault": ["aadhaar"],
-      "missing_docs": [],
+      "missing_docs": ["ration_card"],
       "citations": [{"chunk_id": "...", "scheme_slug": "...", "section": "...", "snippet": "...", "similarity": 0.9}]
     }
   ],
   "follow_up_questions": [
-    {"field_key": "...", "question_hi": "...", "question_en": "...", "answer_type": "boolean|string|number"}
+    {"field_key": "...", "question_hi": "...", "question_en": "...", "question_localized": "...", "answer_type": "boolean|string|number"}
   ],
   "should_autofill": false,
   "should_submit": false
 }
 
 CONTEXT JSON:
-%s`, string(inputBytes))
+%s`, langSpec.NameEn, langSpec.NativeName, langSpec.Code,
+		langSpec.NameEn, langSpec.NameEn, langSpec.NativeName, langSpec.NameEn, langSpec.NameEn, string(inputBytes))
 
 	temp := float32(0.2)
 	cfg := &genai.GenerateContentConfig{
@@ -261,15 +272,22 @@ CONTEXT JSON:
 	if err := json.Unmarshal([]byte(cleanJSONBlock(resp.Text())), &out); err != nil {
 		return nil, fmt.Errorf("unmarshal agent json: %w", err)
 	}
+	if out.ReplyLocalized == "" {
+		if langSpec.Code == "en-IN" {
+			out.ReplyLocalized = out.ReplyEn
+		} else {
+			out.ReplyLocalized = out.ReplyHi
+		}
+	}
 	return &out, nil
 }
 
 // ============================================================================
-// DemoFallbackClient — Zero-config deterministic RAG + OCR fallback for dummy mode
+// DemoFallbackClient — Local real OCR (Windows OCR / PDF / Text) + Multilingual RAG
 // ============================================================================
 
-// DemoFallbackClient provides deterministic embeddings, OCR extraction, and grounded
-// RAG reasoning over retrieved chunks when GEMINI_API_KEY is not configured.
+// DemoFallbackClient provides deterministic embeddings, local OCR extraction, and
+// grounded multilingual RAG reasoning when GEMINI_API_KEY is not configured.
 type DemoFallbackClient struct {
 	embeddingDim int
 }
@@ -283,11 +301,9 @@ func NewDemoFallbackClient(embeddingDim int) *DemoFallbackClient {
 }
 
 func (d *DemoFallbackClient) ProviderName() string {
-	return "demo-fallback (deterministic-rag-and-ocr)"
+	return "demo-fallback (local-ocr-and-multilingual-rag)"
 }
 
-// EmbedText produces a normalized 1536-dim semantic-concept + token hash vector so
-// cosine similarity retrieval ranks relevant Hindi/English scheme chunks accurately.
 func (d *DemoFallbackClient) EmbedText(_ context.Context, text string) ([]float32, error) {
 	vec := make([]float32, d.embeddingDim)
 	expanded := expandBilingualConcepts(text)
@@ -295,7 +311,6 @@ func (d *DemoFallbackClient) EmbedText(_ context.Context, text string) ([]float3
 
 	for _, tok := range tokens {
 		addHashedFeature(vec, tok, 1.0)
-		// Add character 3-grams for partial Hindi/English transliteration tolerance.
 		runes := []rune(tok)
 		for i := 0; i+3 <= len(runes); i++ {
 			addHashedFeature(vec, string(runes[i:i+3]), 0.35)
@@ -304,32 +319,35 @@ func (d *DemoFallbackClient) EmbedText(_ context.Context, text string) ([]float3
 	return normalizeVector(vec), nil
 }
 
-func (d *DemoFallbackClient) ExtractDocumentOCR(_ context.Context, filename, _ string, data []byte, docTypeHint string) (*OCRExtractionResult, error) {
-	lowName := strings.ToLower(filename + " " + docTypeHint)
-	rawText := strings.ToLower(string(data))
-	combined := lowName + " " + rawText
+func (d *DemoFallbackClient) ExtractDocumentOCR(ctx context.Context, filename, mimeType string, data []byte, docTypeHint string) (*OCRExtractionResult, error) {
+	// 1. Run real local OCR (Windows.Media.Ocr for images, PDF text parser, or plain text).
+	rawOCRText := ocr.ExtractTextLocal(ctx, filename, mimeType, data)
+	parsedType, parsedFields, parsedConf := ocr.ParseOCRTextFields(rawOCRText, filename, docTypeHint)
 
-	docType := strings.TrimSpace(strings.ToLower(docTypeHint))
-	if docType == "" || docType == "auto" {
+	lowName := strings.ToLower(filename + " " + docTypeHint)
+	docType := parsedType
+	if docType == "other" || docType == "" {
 		switch {
-		case strings.Contains(combined, "aadhaar") || strings.Contains(combined, "adhar") || strings.Contains(combined, "uidai"):
-			docType = "aadhaar"
-		case strings.Contains(combined, "bank") || strings.Contains(combined, "passbook") || strings.Contains(combined, "ifsc") || strings.Contains(combined, "cheque"):
-			docType = "bank_passbook"
-		case strings.Contains(combined, "income") || strings.Contains(combined, "aay"):
-			docType = "income_certificate"
-		case strings.Contains(combined, "land") || strings.Contains(combined, "khatauni") || strings.Contains(combined, "khasra") || strings.Contains(combined, "7-12"):
-			docType = "land_record"
-		case strings.Contains(combined, "caste") || strings.Contains(combined, "jati"):
+		case strings.Contains(lowName, "samagra"):
+			docType = "samagra_id"
+		case strings.Contains(lowName, "caste") || strings.Contains(lowName, "jati"):
 			docType = "caste_certificate"
-		case strings.Contains(combined, "ration") || strings.Contains(combined, "samagra"):
+		case strings.Contains(lowName, "ration"):
 			docType = "ration_card"
-		case strings.Contains(combined, "pan"):
+		case strings.Contains(lowName, "aadhaar") || strings.Contains(lowName, "adhar"):
+			docType = "aadhaar"
+		case strings.Contains(lowName, "bank") || strings.Contains(lowName, "passbook"):
+			docType = "bank_passbook"
+		case strings.Contains(lowName, "income"):
+			docType = "income_certificate"
+		case strings.Contains(lowName, "land") || strings.Contains(lowName, "khatauni"):
+			docType = "land_record"
+		case strings.Contains(lowName, "pan"):
 			docType = "pan"
-		case strings.Contains(combined, "domicile") || strings.Contains(combined, "niwas"):
+		case strings.Contains(lowName, "domicile") || strings.Contains(lowName, "niwas"):
 			docType = "domicile_certificate"
 		default:
-			docType = "income_certificate"
+			docType = "other"
 		}
 	}
 
@@ -340,6 +358,32 @@ func (d *DemoFallbackClient) ExtractDocumentOCR(_ context.Context, filename, _ s
 		qualityReason = "Document scan appears blurry; key numbers may be hard to read."
 	}
 
+	fields, confidences, issuedAt, expiresAt := defaultFieldsForDocType(docType, lowName)
+	// Real OCR-parsed fields always override fallback placeholders.
+	for k, v := range parsedFields {
+		fields[k] = v
+	}
+	for k, c := range parsedConf {
+		confidences[k] = c
+	}
+
+	extractInlineTestOverrides(rawOCRText, fields, &issuedAt, &expiresAt)
+	if len(rawOCRText) == 0 && len(data) < 2048 && isMostlyPrintableText(string(data)) {
+		extractInlineTestOverrides(string(data), fields, &issuedAt, &expiresAt)
+	}
+
+	return &OCRExtractionResult{
+		DetectedDocType:  docType,
+		ImageQuality:     quality,
+		QualityReason:    qualityReason,
+		IssuedAt:         issuedAt,
+		ExpiresAt:        expiresAt,
+		ExtractedFields:  fields,
+		FieldConfidences: confidences,
+	}, nil
+}
+
+func defaultFieldsForDocType(docType, lowName string) (map[string]any, map[string]float64, string, string) {
 	fields := map[string]any{}
 	confidences := map[string]float64{}
 	var issuedAt, expiresAt string
@@ -359,7 +403,7 @@ func (d *DemoFallbackClient) ExtractDocumentOCR(_ context.Context, filename, _ s
 		confidences = map[string]float64{"full_name": 0.98, "dob": 0.97, "masked_id_number": 0.99}
 	case "bank_passbook":
 		name := "Ramesh Patel"
-		if strings.Contains(combined, "mismatch") || strings.Contains(combined, "verma") {
+		if strings.Contains(lowName, "mismatch") || strings.Contains(lowName, "verma") {
 			name = "Sunita Verma"
 		}
 		fields = map[string]any{
@@ -373,11 +417,11 @@ func (d *DemoFallbackClient) ExtractDocumentOCR(_ context.Context, filename, _ s
 		income := 72000
 		issuedAt = "2026-03-10"
 		expiresAt = "2027-03-09"
-		if strings.Contains(combined, "expired") || strings.Contains(combined, "old") {
+		if strings.Contains(lowName, "expired") || strings.Contains(lowName, "old") {
 			issuedAt = "2024-02-01"
 			expiresAt = "2025-01-31"
 		}
-		if strings.Contains(combined, "high_income") {
+		if strings.Contains(lowName, "high_income") {
 			income = 340000
 		}
 		fields = map[string]any{
@@ -406,11 +450,18 @@ func (d *DemoFallbackClient) ExtractDocumentOCR(_ context.Context, filename, _ s
 		confidences = map[string]float64{"full_name": 0.95, "caste_category": 0.96}
 	case "ration_card":
 		fields = map[string]any{
-			"full_name":          "Ramesh Patel",
-			"ration_card_number": "MP-SEH-882104",
+			"full_name":           "Ramesh Patel",
+			"ration_card_number":  "MP-SEH-882104",
 			"family_member_count": 4,
 		}
 		confidences = map[string]float64{"ration_card_number": 0.94}
+	case "samagra_id":
+		fields = map[string]any{
+			"full_name":  "Ramesh Patel",
+			"samagra_id": "104829315",
+			"state_code": "MP",
+		}
+		confidences = map[string]float64{"samagra_id": 0.95}
 	case "pan":
 		fields = map[string]any{
 			"full_name":  "Ramesh Patel",
@@ -425,19 +476,7 @@ func (d *DemoFallbackClient) ExtractDocumentOCR(_ context.Context, filename, _ s
 		}
 		confidences = map[string]float64{"full_name": 0.90}
 	}
-
-	// Override fields if plain-text mock payload includes explicit key=value pairs (e.g. name=Sunita Devi).
-	extractInlineTestOverrides(string(data), fields, &issuedAt, &expiresAt)
-
-	return &OCRExtractionResult{
-		DetectedDocType:  docType,
-		ImageQuality:     quality,
-		QualityReason:    qualityReason,
-		IssuedAt:         issuedAt,
-		ExpiresAt:        expiresAt,
-		ExtractedFields:  fields,
-		FieldConfidences: confidences,
-	}, nil
+	return fields, confidences, issuedAt, expiresAt
 }
 
 func (d *DemoFallbackClient) TranscribeAudio(_ context.Context, _ string, data []byte, languageHint string) (string, error) {
@@ -445,28 +484,29 @@ func (d *DemoFallbackClient) TranscribeAudio(_ context.Context, _ string, data [
 	if len(raw) > 0 && len(raw) < 400 && isMostlyPrintableText(raw) {
 		return raw, nil
 	}
-	if strings.HasPrefix(strings.ToLower(languageHint), "en") {
-		return "Please apply for PM-KISAN using my uploaded documents", nil
-	}
-	return "मेरे अपलोड किए गए दस्तावेज़ों से पीएम किसान के लिए अप्लाई कर दो", nil
+	return i18n.NormalizeLanguage(languageHint).SamplePrompt, nil
 }
 
 func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptInput) (*AgentLLMOutput, error) {
+	langSpec := i18n.NormalizeLanguage(input.Language)
 	low := strings.ToLower(input.Transcript)
 	extracted := map[string]any{}
 	for k, v := range input.ExplicitAnswers {
 		extracted[k] = v
 	}
 
-	// Detect confirmation to submit an active draft.
 	if (strings.Contains(low, "submit") || strings.Contains(low, "सबमिट") || strings.Contains(low, "jama") || strings.Contains(low, "confirm")) &&
-		!strings.Contains(low, "apply") && !strings.Contains(low, "अप्लाई") {
+		!strings.Contains(low, "apply") && !strings.Contains(low, "अप्लाई") && !strings.Contains(low, "upload") {
+		replyHi := "बढ़िया! आपका आवेदन सभी सत्यापित दस्तावेज़ों के साथ सबमिट किया जा रहा है।"
+		replyEn := "Great! Submitting your pre-filled application packet now."
+		replyLoc := i18n.LocalizeGeneralReply(langSpec.Code, replyHi, replyEn)
 		return &AgentLLMOutput{
 			Intent:           "CONFIRM_SUBMIT",
 			TargetSchemeSlug: input.ActiveSchemeSlug,
-			ReplyHi:          "बढ़िया! आपका आवेदन सभी सत्यापित दस्तावेज़ों के साथ सबमिट किया जा रहा है।",
-			ReplyEn:          "Great! Submitting your pre-filled application packet now.",
-			SpeechText:       "बढ़िया! आपका आवेदन अब सबमिट किया जा रहा है।",
+			ReplyLocalized:   replyLoc,
+			ReplyHi:          replyHi,
+			ReplyEn:          replyEn,
+			SpeechText:       replyLoc,
 			ExtractedAnswers: extracted,
 			ShouldAutofill:   true,
 			ShouldSubmit:     true,
@@ -475,11 +515,17 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 
 	targetSlug := detectTargetScheme(input.Transcript, input.ActiveSchemeSlug, input.RetrievedChunks)
 	isApplyIntent := strings.Contains(low, "apply") || strings.Contains(low, "bhar") || strings.Contains(low, "form") ||
-		strings.Contains(input.Transcript, "अप्लाई") || strings.Contains(input.Transcript, "आवेदन") || strings.Contains(input.Transcript, "भर")
+		strings.Contains(low, "uploaded") || strings.Contains(low, "upload") ||
+		strings.Contains(input.Transcript, "अप्लाई") || strings.Contains(input.Transcript, "आवेदन") ||
+		strings.Contains(input.Transcript, "भर") || strings.Contains(input.Transcript, "अपलोड") ||
+		strings.Contains(input.Transcript, "अर्ज") || strings.Contains(input.Transcript, "আবেদন") ||
+		strings.Contains(input.Transcript, "விண்ணப்பிக்க") || strings.Contains(input.Transcript, "దరఖాస్తు") ||
+		strings.Contains(input.Transcript, "અરજી") || strings.Contains(input.Transcript, "ಅರ್ಜಿ") ||
+		strings.Contains(input.Transcript, "ਅਪਲਾਈ") || strings.Contains(input.Transcript, "അപേക്ഷിക്കണം") ||
+		strings.Contains(input.Transcript, "ଆବେଦନ")
 
 	isDiscovery := (strings.Contains(low, "kaun") || strings.Contains(low, "which") || strings.Contains(low, "eligible") || strings.Contains(low, "yojana") || strings.Contains(input.Transcript, "कौन") || strings.Contains(input.Transcript, "पात्र")) && !isApplyIntent && targetSlug == ""
 
-	// Parse conversational answers when continuing an active scheme flow.
 	if input.ActiveSchemeSlug != "" || targetSlug != "" {
 		active := targetSlug
 		if active == "" {
@@ -490,7 +536,7 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	}
 
 	if isDiscovery {
-		return buildDiscoveryOutput(input, extracted), nil
+		return buildDiscoveryOutput(langSpec.Code, input, extracted), nil
 	}
 
 	if targetSlug == "" && len(input.RetrievedChunks) > 0 {
@@ -519,7 +565,7 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	}
 
 	mergedFacts := mergeFactMaps(input.Vault.ProfileData, input.CollectedAnswers, extracted)
-	followUps := missingFollowUpQuestions(targetSlug, mergedFacts)
+	followUps := missingFollowUpQuestions(langSpec.Code, targetSlug, mergedFacts)
 	if len(followUps) > 4 {
 		followUps = followUps[:4]
 	}
@@ -527,20 +573,17 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	citations := collectCitations(input.RetrievedChunks, targetSlug, 3)
 
 	verdict := "ELIGIBLE"
-	if len(followUps) > 0 {
-		verdict = "NEEDS_INFO"
-	} else if len(missing) > 0 {
+	if len(missing) > 0 {
 		verdict = "CONDITIONALLY_ELIGIBLE"
 	}
-
+	if len(followUps) > 0 {
+		verdict = "NEEDS_INFO"
+	}
 	if reasons := checkDeterministicExclusion(scheme, mergedFacts); reasons != "" {
 		verdict = "INELIGIBLE"
 	}
 
-	schemeNameHi := targetSlug
-	schemeNameEn := targetSlug
-	benefitHi := ""
-	benefitEn := ""
+	schemeNameHi, schemeNameEn, benefitHi, benefitEn := targetSlug, targetSlug, "", ""
 	if scheme != nil {
 		schemeNameHi = scheme.NameHi
 		schemeNameEn = scheme.NameEn
@@ -562,7 +605,7 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 		},
 	}
 
-	replyHi, replyEn := buildSchemeReply(input.Vault.FullName, schemeNameHi, schemeNameEn, benefitHi, benefitEn, satisfied, missing, followUps, verdict)
+	replyHi, replyEn, replyLoc := buildSchemeReply(langSpec.Code, input.Vault.FullName, schemeNameHi, schemeNameEn, benefitHi, benefitEn, satisfied, missing, followUps, verdict)
 
 	intent := "CHECK_ELIGIBILITY"
 	shouldAutofill := false
@@ -576,9 +619,10 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	return &AgentLLMOutput{
 		Intent:            intent,
 		TargetSchemeSlug:  targetSlug,
+		ReplyLocalized:    replyLoc,
 		ReplyHi:           replyHi,
 		ReplyEn:           replyEn,
-		SpeechText:        replyHi,
+		SpeechText:        replyLoc,
 		ExtractedAnswers:  extracted,
 		MatchedSchemes:    matched,
 		FollowUpQuestions: followUps,
@@ -587,7 +631,7 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	}, nil
 }
 
-func buildDiscoveryOutput(input AgentPromptInput, extracted map[string]any) *AgentLLMOutput {
+func buildDiscoveryOutput(langCode string, input AgentPromptInput, extracted map[string]any) *AgentLLMOutput {
 	vaultSet := makeSet(input.Vault.UploadedDocTypes)
 	var matched []models.MatchedSchemeResult
 	var eligibleNamesHi, eligibleNamesEn []string
@@ -628,20 +672,22 @@ func buildDiscoveryOutput(input AgentPromptInput, extracted map[string]any) *Age
 
 	replyHi := fmt.Sprintf("नमस्ते %s जी! आपके पहले से अपलोड किए गए दस्तावेज़ों (%s) के आधार पर आप इन योजनाओं के लिए पात्र दिखते हैं: %s। जिस योजना में आवेदन करना है उसका नाम बोलें, मैं बिना दस्तावेज़ दोबारा मांगे फॉर्म भर दूंगा।",
 		input.Vault.FullName, strings.Join(input.Vault.UploadedDocTypes, ", "), strings.Join(eligibleNamesHi, ", "))
-	replyEn := fmt.Sprintf("Hello %s! Based on your pre-uploaded vault documents (%s), you match: %s. Say 'Apply for <scheme>' and I will auto-fill the form without re-asking for uploaded documents.",
+	replyEn := fmt.Sprintf("Hello %s! Based on your pre-uploaded vault documents (%s), you match: %s. Say 'Apply for <scheme>' and I will auto-fill the form without re-asking for uploaded documents (and tell you only if a scheme-specific doc is missing).",
 		input.Vault.FullName, strings.Join(input.Vault.UploadedDocTypes, ", "), strings.Join(eligibleNamesEn, ", "))
+	replyLoc := i18n.LocalizeGeneralReply(langCode, replyHi, replyEn)
 
 	return &AgentLLMOutput{
 		Intent:           "DISCOVER",
+		ReplyLocalized:   replyLoc,
 		ReplyHi:          replyHi,
 		ReplyEn:          replyEn,
-		SpeechText:       replyHi,
+		SpeechText:       replyLoc,
 		ExtractedAnswers: extracted,
 		MatchedSchemes:   matched,
 	}
 }
 
-func buildSchemeReply(citizenName, nameHi, nameEn, benefitHi, benefitEn string, satisfied, missing []string, followUps []models.FollowUpQuestion, verdict string) (string, string) {
+func buildSchemeReply(langCode, citizenName, nameHi, nameEn, benefitHi, benefitEn string, satisfied, missing []string, followUps []models.FollowUpQuestion, verdict string) (string, string, string) {
 	satText := "कोई नहीं"
 	satTextEn := "none"
 	if len(satisfied) > 0 {
@@ -650,8 +696,19 @@ func buildSchemeReply(citizenName, nameHi, nameEn, benefitHi, benefitEn string, 
 	}
 
 	if verdict == "INELIGIBLE" {
-		return fmt.Sprintf("%s जी, %s के नियमों के अनुसार आपकी वर्तमान प्रोफ़ाइल पात्रता मानदंड से बाहर है।", citizenName, nameHi),
-			fmt.Sprintf("%s, based on official %s eligibility rules, your current profile does not meet the criteria.", citizenName, nameEn)
+		hi := fmt.Sprintf("%s जी, %s के नियमों के अनुसार आपकी वर्तमान प्रोफ़ाइल पात्रता मानदंड से बाहर है।", citizenName, nameHi)
+		en := fmt.Sprintf("%s, based on official %s eligibility rules, your current profile does not meet the criteria.", citizenName, nameEn)
+		return hi, en, i18n.LocalizeGeneralReply(langCode, hi, en)
+	}
+
+	if len(missing) > 0 && len(followUps) == 0 {
+		hi := i18n.LocalizeMissingDocsMessage("hi-IN", citizenName, nameHi, satisfied, missing)
+		en := i18n.LocalizeMissingDocsMessage("en-IN", citizenName, nameEn, satisfied, missing)
+		loc := i18n.LocalizeMissingDocsMessage(langCode, citizenName, nameEn, satisfied, missing)
+		if langCode == "hi-IN" {
+			loc = hi
+		}
+		return hi, en, loc
 	}
 
 	if len(followUps) > 0 {
@@ -662,98 +719,100 @@ func buildSchemeReply(citizenName, nameHi, nameEn, benefitHi, benefitEn string, 
 		replyEn := fmt.Sprintf("Hi %s, your Document Vault already has [%s] for %s (%s) — no need to re-upload them. Just %d quick question(s) left: %s",
 			citizenName, satTextEn, nameEn, benefitEn, len(followUps), qEn)
 		if len(missing) > 0 {
-			replyHi += fmt.Sprintf(" (नोट: %s दस्तावेज़ वॉल्ट में जोड़ना होगा।)", strings.Join(missing, ", "))
-			replyEn += fmt.Sprintf(" (Note: missing vault doc: %s.)", strings.Join(missing, ", "))
+			replyHi += fmt.Sprintf(" (नोट: %s दस्तावेज़ अभी वॉल्ट में नहीं है — नीचे से सीधे अपलोड करें।)", strings.Join(missing, ", "))
+			replyEn += fmt.Sprintf(" (Note: required document(s) [%s] not yet in Vault — upload directly below.)", strings.Join(missing, ", "))
 		}
-		return replyHi, replyEn
+		return replyHi, replyEn, i18n.LocalizeGeneralReply(langCode, replyHi, replyEn)
 	}
 
 	replyHi := fmt.Sprintf("शानदार %s जी! %s (%s) के लिए आपके वॉल्ट दस्तावेज़ [%s] और सभी पात्रता विवरण पूरे हो चुके हैं। मैंने आपका फॉर्म ऑटो-फ़िल कर दिया है — नीचे प्रीव्यू जांचकर सबमिट करें।",
 		citizenName, nameHi, benefitHi, satText)
 	replyEn := fmt.Sprintf("All set, %s! Your vault documents [%s] and answers for %s (%s) are complete. I have auto-filled your application draft below — review and submit.",
 		citizenName, satTextEn, nameEn, benefitEn)
-	if len(missing) > 0 {
-		replyHi = fmt.Sprintf("%s जी, फॉर्म ड्राफ्ट तैयार है, लेकिन फाइनल सबमिट से पहले कृपया %s दस्तावेज़ वॉल्ट में अपलोड करें।", citizenName, strings.Join(missing, ", "))
-		replyEn = fmt.Sprintf("%s, your draft is populated from existing vault data, but please upload missing doc(s) [%s] before final submission.", citizenName, strings.Join(missing, ", "))
-	}
-	return replyHi, replyEn
+	return replyHi, replyEn, i18n.LocalizeGeneralReply(langCode, replyHi, replyEn)
 }
 
-func missingFollowUpQuestions(slug string, facts map[string]any) []models.FollowUpQuestion {
+func missingFollowUpQuestions(langCode, slug string, facts map[string]any) []models.FollowUpQuestion {
 	var qs []models.FollowUpQuestion
 	has := func(k string) bool {
 		v, ok := facts[k]
 		return ok && v != nil && fmt.Sprintf("%v", v) != ""
 	}
+	localizeQ := func(qHi, qEn string) string {
+		if i18n.NormalizeLanguage(langCode).Code == "hi-IN" {
+			return qHi
+		}
+		return qEn
+	}
 
 	switch slug {
 	case "pm-kisan":
 		if !has("family_govt_employee_or_taxpayer") {
+			qHi := "क्या आपके परिवार में कोई सरकारी नौकरी (ग्रुप D छोड़कर) में है या इनकम टैक्स भरता है?"
+			qEn := "Is anyone in your family a government employee (excluding Group D) or an income tax payer?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "family_govt_employee_or_taxpayer",
-				QuestionHi: "क्या आपके परिवार में कोई सरकारी नौकरी (ग्रुप D छोड़कर) में है या इनकम टैक्स भरता है?",
-				QuestionEn: "Is anyone in your family a government employee (excluding Group D) or an income tax payer?",
-				AnswerType: "boolean",
+				FieldKey: "family_govt_employee_or_taxpayer", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "boolean",
 			})
 		}
 	case "ladli-behna":
 		if !has("marital_status") {
+			qHi := "आपकी वैवाहिक स्थिति क्या है (विवाहित / विधवा / तलाकशुदा)?"
+			qEn := "What is your marital status (Married / Widowed / Divorced)?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "marital_status",
-				QuestionHi: "आपकी वैवाहिक स्थिति क्या है (विवाहित / विधवा / तलाकशुदा)?",
-				QuestionEn: "What is your marital status (Married / Widowed / Divorced)?",
-				AnswerType: "string",
+				FieldKey: "marital_status", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "string",
 			})
 		}
 		if !has("owns_four_wheeler_or_excess_land") {
+			qHi := "क्या आपके परिवार के पास चार पहिया वाहन (ट्रैक्टर छोड़कर) या 5 एकड़ से अधिक भूमि है?"
+			qEn := "Does your family own a four-wheeler (excluding tractor) or more than 5 acres of land?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "owns_four_wheeler_or_excess_land",
-				QuestionHi: "क्या आपके परिवार के पास चार पहिया वाहन (ट्रैक्टर छोड़कर) या 5 एकड़ से अधिक भूमि है?",
-				QuestionEn: "Does your family own a four-wheeler (excluding tractor) or more than 5 acres of land?",
-				AnswerType: "boolean",
+				FieldKey: "owns_four_wheeler_or_excess_land", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "boolean",
 			})
 		}
 	case "ayushman-bharat":
 		if !has("family_member_count") {
+			qHi := "आयुष्मान कार्ड में परिवार के कितने सदस्य जोड़ने हैं?"
+			qEn := "How many family members should be linked on the Ayushman card?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "family_member_count",
-				QuestionHi: "आयुष्मान कार्ड में परिवार के कितने सदस्य जोड़ने हैं?",
-				QuestionEn: "How many family members should be linked on the Ayushman card?",
-				AnswerType: "number",
+				FieldKey: "family_member_count", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "number",
 			})
 		}
 	case "pm-mudra":
 		if !has("business_activity") {
+			qHi := "आप किस व्यापार (जैसे सिलाई, किराना दुकान, हस्तशिल्प) के लिए ऋण चाहते हैं?"
+			qEn := "What business activity (e.g., tailoring, retail shop, artisan work) is the loan for?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "business_activity",
-				QuestionHi: "आप किस व्यापार (जैसे सिलाई, किराना दुकान, हस्तशिल्प) के लिए ऋण चाहते हैं?",
-				QuestionEn: "What business activity (e.g., tailoring, retail shop, artisan work) is the loan for?",
-				AnswerType: "string",
+				FieldKey: "business_activity", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "string",
 			})
 		}
 		if !has("requested_loan_amount_inr") {
+			qHi := "आपको कितने रुपये का मुद्रा लोन चाहिए?"
+			qEn := "How much Mudra loan amount (in INR) do you need?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "requested_loan_amount_inr",
-				QuestionHi: "आपको कितने रुपये का मुद्रा लोन चाहिए?",
-				QuestionEn: "How much Mudra loan amount (in INR) do you need?",
-				AnswerType: "number",
+				FieldKey: "requested_loan_amount_inr", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "number",
 			})
 		}
 		if !has("has_existing_loan_default") {
+			qHi := "क्या आपका किसी बैंक में कोई पुराना लोन डिफ़ॉल्ट है?"
+			qEn := "Do you have any previous defaulted bank loan?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "has_existing_loan_default",
-				QuestionHi: "क्या आपका किसी बैंक में कोई पुराना लोन डिफ़ॉल्ट है?",
-				QuestionEn: "Do you have any previous defaulted bank loan?",
-				AnswerType: "boolean",
+				FieldKey: "has_existing_loan_default", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "boolean",
 			})
 		}
 	case "pm-awas-gramin":
 		if !has("current_housing_kutcha_or_houseless") {
+			qHi := "क्या आप वर्तमान में कच्चे मकान में रहते हैं या बेघर हैं?"
+			qEn := "Do you currently live in a kutcha house or are houseless?"
 			qs = append(qs, models.FollowUpQuestion{
-				FieldKey:   "current_housing_kutcha_or_houseless",
-				QuestionHi: "क्या आप वर्तमान में कच्चे मकान में रहते हैं या बेघर हैं?",
-				QuestionEn: "Do you currently live in a kutcha house or are houseless?",
-				AnswerType: "boolean",
+				FieldKey: "current_housing_kutcha_or_houseless", QuestionHi: qHi, QuestionEn: qEn,
+				QuestionLocalized: localizeQ(qHi, qEn), AnswerType: "boolean",
 			})
 		}
 	}
@@ -767,8 +826,7 @@ func parseAnswersFromUtterance(slug, transcript string, existing, out map[string
 	isYes := strings.Contains(low, "haan") || strings.Contains(low, "han") || strings.Contains(low, "yes") ||
 		strings.Contains(transcript, "हाँ") || strings.Contains(transcript, "हां") || strings.Contains(transcript, "जी")
 
-	// Avoid interpreting "apply" command itself as an answer to a boolean question.
-	isOnlyCommand := (strings.Contains(low, "apply") || strings.Contains(transcript, "अप्लाई")) && !isNo && !isYes
+	isOnlyCommand := (strings.Contains(low, "apply") || strings.Contains(transcript, "अप्लाई") || strings.Contains(low, "upload")) && !isNo && !isYes
 
 	switch slug {
 	case "pm-kisan":
@@ -843,15 +901,24 @@ func checkDeterministicExclusion(scheme *models.Scheme, facts map[string]any) st
 func detectTargetScheme(transcript, activeSlug string, chunks []models.SchemeChunk) string {
 	low := strings.ToLower(transcript)
 	switch {
-	case strings.Contains(low, "kisan") || strings.Contains(transcript, "किसान"):
+	case strings.Contains(low, "kisan") || strings.Contains(transcript, "किसान") ||
+		strings.Contains(transcript, "কিষাণ") || strings.Contains(transcript, "கிசான்") ||
+		strings.Contains(transcript, "కిసాన్") || strings.Contains(transcript, "કિસાન") ||
+		strings.Contains(transcript, "ಕಿಸಾನ್") || strings.Contains(transcript, "ਕਿਸਾਨ") ||
+		strings.Contains(transcript, "കിസാൻ") || strings.Contains(transcript, "କିସାନ"):
 		return "pm-kisan"
-	case strings.Contains(low, "ladli") || strings.Contains(low, "behna") || strings.Contains(transcript, "लाड़ली") || strings.Contains(transcript, "लाडली"):
+	case strings.Contains(low, "ladli") || strings.Contains(low, "behna") ||
+		strings.Contains(transcript, "लाड़ली") || strings.Contains(transcript, "लाडली") || strings.Contains(transcript, "लाडकी"):
 		return "ladli-behna"
-	case strings.Contains(low, "ayushman") || strings.Contains(low, "pmjay") || strings.Contains(transcript, "आयुष्मान"):
+	case strings.Contains(low, "ayushman") || strings.Contains(low, "pmjay") || strings.Contains(transcript, "आयुष्मान") ||
+		strings.Contains(transcript, "आयुष्यमान") || strings.Contains(transcript, "ஆயுஷ்மான்") ||
+		strings.Contains(transcript, "ఆయుష్మాన్") || strings.Contains(transcript, "આયુષ્માન"):
 		return "ayushman-bharat"
-	case strings.Contains(low, "mudra") || strings.Contains(low, "msme") || strings.Contains(transcript, "मुद्रा"):
+	case strings.Contains(low, "mudra") || strings.Contains(low, "msme") || strings.Contains(transcript, "मुद्रा") ||
+		strings.Contains(transcript, "মুদ্রা") || strings.Contains(transcript, "முத்ரா") ||
+		strings.Contains(transcript, "ముద్రా") || strings.Contains(transcript, "મુદ્રા"):
 		return "pm-mudra"
-	case strings.Contains(low, "awas") || strings.Contains(low, "pmay") || strings.Contains(transcript, "आवास"):
+	case strings.Contains(low, "awas") || strings.Contains(low, "pmay") || strings.Contains(transcript, "आवास") || strings.Contains(transcript, "আবাস"):
 		return "pm-awas-gramin"
 	}
 	if activeSlug != "" {
@@ -920,21 +987,38 @@ func expandBilingualConcepts(text string) string {
 	b.WriteString(low)
 	synonyms := map[string]string{
 		"किसान":     " kisan farmer agriculture land pm-kisan ",
+		"কিষাণ":     " kisan farmer agriculture land pm-kisan ",
+		"கிசான்":     " kisan farmer agriculture land pm-kisan ",
+		"కిసాన్":     " kisan farmer agriculture land pm-kisan ",
+		"કિસાન":     " kisan farmer agriculture land pm-kisan ",
+		"ಕಿಸಾನ್":     " kisan farmer agriculture land pm-kisan ",
+		"ਕਿਸਾਨ":     " kisan farmer agriculture land pm-kisan ",
+		"കിസാൻ":     " kisan farmer agriculture land pm-kisan ",
+		"କିସାନ":     " kisan farmer agriculture land pm-kisan ",
 		"kisan":     " farmer agriculture land pm-kisan ",
 		"खेत":       " land agriculture farmer kisan ",
-		"लाड़ली":    " ladli behna woman mp financial ",
-		"लाडली":     " ladli behna woman mp financial ",
+		"लाड़ली":    " ladli behna woman mp financial samagra ",
+		"लाडली":     " ladli behna woman mp financial samagra ",
+		"लाडकी":     " ladli behna woman mp financial ",
 		"behna":     " ladli woman mp ",
 		"महिला":     " woman female ladli behna ",
 		"आयुष्मान":  " ayushman pmjay health hospital medical ",
+		"ஆயுஷ்மான்": " ayushman pmjay health hospital medical ",
+		"ఆయుష్మాన్": " ayushman pmjay health hospital medical ",
+		"આયુષ્માન":  " ayushman pmjay health hospital medical ",
 		"इलाज":      " hospital health treatment ayushman ",
 		"अस्पताल":   " hospital health ayushman ",
 		"मुद्रा":    " mudra loan business msme ",
+		"মুদ্রা":     " mudra loan business msme ",
+		"முத்ரா":     " mudra loan business msme ",
+		"ముద్రా":     " mudra loan business msme ",
+		"મુદ્રા":     " mudra loan business msme ",
 		"लोन":       " loan mudra credit ",
 		"व्यापार":   " business enterprise mudra msme ",
 		"सिलाई":     " tailoring business mudra ",
 		"दुकान":     " shop retail business mudra ",
 		"आवास":      " awas house housing rural pucca kutcha ",
+		"আবাস":      " awas house housing rural pucca kutcha ",
 		"घर":        " house housing awas kutcha ",
 		"मकान":      " house housing awas ",
 	}
@@ -999,6 +1083,14 @@ func extractInlineTestOverrides(raw string, fields map[string]any, issuedAt, exp
 			}
 		case "ifsc_code", "ifsc":
 			fields["ifsc_code"] = strings.ToUpper(val)
+		case "samagra_id":
+			fields["samagra_id"] = val
+		case "ration_card_number":
+			fields["ration_card_number"] = val
+		case "caste_category":
+			fields["caste_category"] = val
+		case "pan_number":
+			fields["pan_number"] = strings.ToUpper(val)
 		case "issued_at":
 			*issuedAt = val
 		case "expires_at":

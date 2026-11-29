@@ -65,9 +65,11 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Get("/healthz", healthH.Get)
 
 	r.Route("/api/v1", func(api chi.Router) {
-		// Public scheme catalog & RAG exploration endpoints
+		// Public scheme catalog, language list & document lineup definitions
 		api.Get("/schemes", schemeH.List)
 		api.Get("/schemes/{slug}", schemeH.GetBySlug)
+		api.Get("/languages", schemeH.ListLanguages)
+		api.Get("/document-types", docH.Catalog)
 
 		// Authenticated endpoints (JWT verified in live mode; X-Demo-Role in local DEMO_MODE)
 		api.Group(func(protected chi.Router) {
@@ -85,6 +87,7 @@ func NewRouter(deps Dependencies) http.Handler {
 
 			protected.Post("/citizens/{citizenId}/documents", docH.Upload)
 			protected.Get("/citizens/{citizenId}/documents", docH.ListByCitizen)
+			protected.Get("/citizens/{citizenId}/lineup", docH.Lineup)
 			protected.Patch("/documents/{docId}/verify", docH.Verify)
 			protected.Delete("/documents/{docId}", docH.Delete)
 

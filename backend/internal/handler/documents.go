@@ -236,6 +236,32 @@ func (h *DocumentHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// Catalog handles GET /api/v1/document-types returning the full lineup of supported Vault documents.
+func (h *DocumentHandler) Catalog(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"document_types": ocr.DocumentCatalog(),
+	})
+}
+
+// Lineup handles GET /api/v1/citizens/{citizenId}/lineup returning the citizen's slot-by-slot Vault checklist.
+func (h *DocumentHandler) Lineup(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	citizenID := chi.URLParam(r, "citizenId")
+	docs, err := h.Store.ListDocumentsByCitizen(r.Context(), claims, citizenID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"lineup":         ocr.BuildCitizenLineup(docs),
+		"vault_warnings": ocr.VerifyVaultConsistency(docs, time.Now().UTC()),
+	})
+}
+
 // Delete handles DELETE /api/v1/documents/{docId}.
 func (h *DocumentHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	claims, ok := middleware.ClaimsFromContext(r.Context())
@@ -293,7 +319,7 @@ func normalizeDocType(detected, hint string) string {
 	allowed := map[string]bool{
 		"aadhaar": true, "pan": true, "bank_passbook": true,
 		"income_certificate": true, "caste_certificate": true,
-		"land_record": true, "ration_card": true,
+		"land_record": true, "ration_card": true, "samagra_id": true,
 		"domicile_certificate": true, "photo": true, "other": true,
 	}
 	d := strings.ToLower(strings.TrimSpace(detected))

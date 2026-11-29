@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/gemini"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/i18n"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/rag"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/store"
@@ -41,6 +42,8 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	if req.Language == "" {
 		req.Language = "hi-IN"
 	}
+	langSpec := i18n.NormalizeLanguage(req.Language)
+	req.Language = langSpec.Code
 
 	citizenSummary, err := o.store.GetCitizen(ctx, claims, req.CitizenID)
 	if err != nil {
@@ -197,16 +200,75 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		},
 	})
 
+	// Build actionable MissingDocumentPrompts whenever required docs for a matched scheme are absent from Vault.
+	missingPrompts := buildMissingDocumentPrompts(langSpec.Code, decision.MatchedSchemes, allSchemes)
+	replyLoc := strings.TrimSpace(decision.ReplyLocalized)
+	if replyLoc == "" {
+		if langSpec.Code == "en-IN" {
+			replyLoc = decision.ReplyEn
+		} else {
+			replyLoc = decision.ReplyHi
+		}
+	}
+
 	return &models.VoiceTurnResponse{
-		ConversationID:    conv.ID,
-		Intent:            decision.Intent,
-		ReplyHi:           decision.ReplyHi,
-		ReplyEn:           decision.ReplyEn,
-		SpeechText:        decision.SpeechText,
-		MatchedSchemes:    decision.MatchedSchemes,
-		FollowUpQuestions: decision.FollowUpQuestions,
-		ApplicationDraft:  draft,
+		ConversationID:         conv.ID,
+		Language:               langSpec.Code,
+		LanguageLabel:          langSpec.NativeName,
+		Intent:                 decision.Intent,
+		ReplyLocalized:         replyLoc,
+		ReplyHi:                decision.ReplyHi,
+		ReplyEn:                decision.ReplyEn,
+		SpeechText:             decision.SpeechText,
+		MatchedSchemes:         decision.MatchedSchemes,
+		FollowUpQuestions:      decision.FollowUpQuestions,
+		MissingDocumentPrompts: missingPrompts,
+		ApplicationDraft:       draft,
 	}, nil
+}
+
+func buildMissingDocumentPrompts(langCode string, matched []models.MatchedSchemeResult, schemes []models.Scheme) []models.MissingDocumentPrompt {
+	seen := make(map[string]bool)
+	schemeNames := make(map[string]string, len(schemes))
+	for _, s := range schemes {
+		schemeNames[s.Slug] = s.NameEn
+	}
+
+	var prompts []models.MissingDocumentPrompt
+	for _, ms := range matched {
+		sName := schemeNames[ms.Slug]
+		if sName == "" {
+			sName = ms.NameEn
+		}
+		for _, docType := range ms.MissingDocs {
+			if seen[docType] {
+				continue
+			}
+			seen[docType] = true
+			lblEn := i18n.DocLabelLocalized("en-IN", docType)
+			lblHi := i18n.DocLabelLocalized("hi-IN", docType)
+			lblLoc := i18n.DocLabelLocalized(langCode, docType)
+			reasonEn := fmt.Sprintf("Required to complete %s application.", sName)
+			reasonLoc := reasonEn
+			if langCode == "hi-IN" {
+				reasonLoc = fmt.Sprintf("%s आवेदन पूरा करने के लिए आवश्यक।", ms.NameHi)
+			}
+			prompts = append(prompts, models.MissingDocumentPrompt{
+				DocType:         docType,
+				LabelEn:         lblEn,
+				LabelHi:         lblHi,
+				LabelLocalized:  lblLoc,
+				SchemeSlug:      ms.Slug,
+				Required:        true,
+				ReasonEn:        reasonEn,
+				ReasonLocalized: reasonLoc,
+			})
+		}
+	}
+	if prompts == nil {
+		prompts = []models.MissingDocumentPrompt{}
+	}
+	return prompts
 }
 
 // GenerateTrackingRef builds a deterministic-looking official portal tracking ID for MVP submissions.

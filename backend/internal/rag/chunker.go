@@ -283,6 +283,7 @@ func DefaultFormSchema(slug string) []models.FormFieldSpec {
 		fields := append([]models.FormFieldSpec{}, commonIdentity...)
 		fields = append(fields, bankFields...)
 		fields = append(fields,
+			models.FormFieldSpec{Key: "samagra_id", LabelEn: "Samagra ID / Family ID", LabelHi: "समग्र आईडी", Type: "string", Required: true, VaultPaths: []string{"samagra_id"}},
 			models.FormFieldSpec{Key: "annual_income_inr", LabelEn: "Annual Family Income (INR)", LabelHi: "वार्षिक पारिवारिक आय (₹)", Type: "number", Required: true, VaultPaths: []string{"annual_income_inr"}},
 			models.FormFieldSpec{Key: "marital_status", LabelEn: "Marital Status", LabelHi: "वैवाहिक स्थिति", Type: "string", Required: true, VaultPaths: []string{"marital_status"}},
 			models.FormFieldSpec{Key: "owns_four_wheeler_or_excess_land", LabelEn: "Owns 4-Wheeler or >5 Acres Land?", LabelHi: "चार पहिया वाहन या 5 एकड़ से अधिक भूमि?", Type: "boolean", Required: true, VaultPaths: []string{"owns_four_wheeler_or_excess_land"}},

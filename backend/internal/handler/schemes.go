@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strconv"
 
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/i18n"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/middleware"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/rag"
@@ -11,10 +12,17 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
-// SchemeHandler exposes scheme catalog and RAG inspection endpoints.
+// SchemeHandler exposes scheme catalog, supported languages, and RAG inspection endpoints.
 type SchemeHandler struct {
 	Store     store.Store
 	Retriever *rag.Retriever
+}
+
+// ListLanguages handles GET /api/v1/languages.
+func (h *SchemeHandler) ListLanguages(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"languages": i18n.SupportedLanguages(),
+	})
 }
 
 // List handles GET /api/v1/schemes?state=&category=&q=.

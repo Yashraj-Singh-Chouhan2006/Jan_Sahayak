@@ -4,7 +4,9 @@ import type {
   CitizenSummary,
   CSCDashboardResponse,
   DemoRole,
+  DocumentLineupItem,
   HealthResponse,
+  LanguageSpec,
   Scheme,
   SchemeChunk,
   ValidationWarning,
@@ -56,6 +58,15 @@ export const api = {
 
   listSchemes: (role: DemoRole) =>
     request<{ schemes: Scheme[] }>("/api/v1/schemes", role),
+
+  listLanguages: (role: DemoRole) =>
+    request<{ languages: LanguageSpec[] }>("/api/v1/languages", role),
+
+  getCitizenLineup: (role: DemoRole, citizenId: string) =>
+    request<{
+      lineup: DocumentLineupItem[];
+      vault_warnings: ValidationWarning[];
+    }>(`/api/v1/citizens/${citizenId}/lineup`, role),
 
   searchRAG: (role: DemoRole, q: string, citizenId?: string) =>
     request<{ query: string; chunks: SchemeChunk[] }>(

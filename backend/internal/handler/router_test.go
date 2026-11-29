@@ -213,3 +213,89 @@ func TestCSCDashboardAndConcurrentBatchUpload(t *testing.T) {
 		t.Fatalf("batch upload expected 201, got %d: %s", batchRec.Code, batchRec.Body.String())
 	}
 }
+
+func TestMultilingualMissingDocPromptAndLineup(t *testing.T) {
+	r := setupTestRouter(t, "", true)
+
+	// 1. Check supported languages & citizen document lineup
+	langReq := httptest.NewRequest(http.MethodGet, "/api/v1/languages", nil)
+	langRec := httptest.NewRecorder()
+	r.ServeHTTP(langRec, langReq)
+	if langRec.Code != http.StatusOK || !strings.Contains(langRec.Body.String(), "mr-IN") {
+		t.Fatalf("expected languages list including mr-IN, got %d: %s", langRec.Code, langRec.Body.String())
+	}
+
+	lineReq := httptest.NewRequest(http.MethodGet, "/api/v1/citizens/"+store.DemoRameshCitizenID+"/lineup", nil)
+	lineReq.Header.Set("X-Demo-Role", "citizen")
+	lineRec := httptest.NewRecorder()
+	r.ServeHTTP(lineRec, lineReq)
+	if lineRec.Code != http.StatusOK || !strings.Contains(lineRec.Body.String(), "samagra_id") {
+		t.Fatalf("expected citizen lineup including samagra_id, got %d: %s", lineRec.Code, lineRec.Body.String())
+	}
+
+	// 2. Ramesh asks in Marathi (mr-IN) to apply for Ayushman Bharat (which requires ration_card, missing from his vault!)
+	body1, _ := json.Marshal(models.VoiceTurnRequest{
+		CitizenID:  store.DemoRameshCitizenID,
+		Transcript: "मला आयुष्मान भारत योजनेसाठी अर्ज करायचा आहे",
+		Language:   "mr-IN",
+		Answers:    map[string]any{"family_member_count": 4},
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/voice/turn", bytes.NewReader(body1))
+	req1.Header.Set("X-Demo-Role", "citizen")
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("turn expected 200, got %d: %s", rec1.Code, rec1.Body.String())
+	}
+
+	var resp1 models.VoiceTurnResponse
+	if err := json.Unmarshal(rec1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp1.Language != "mr-IN" || resp1.ReplyLocalized == "" {
+		t.Fatalf("expected localized mr-IN reply, got lang=%q reply=%q", resp1.Language, resp1.ReplyLocalized)
+	}
+	if len(resp1.MissingDocumentPrompts) == 0 || resp1.MissingDocumentPrompts[0].DocType != "ration_card" {
+		t.Fatalf("expected missing_document_prompts for ration_card, got %+v", resp1.MissingDocumentPrompts)
+	}
+
+	// 3. Upload Ration Card using real text OCR extraction, then re-check conversation!
+	var upBody bytes.Buffer
+	mw := multipart.NewWriter(&upBody)
+	_ = mw.WriteField("doc_type_hint", "ration_card")
+	_ = mw.WriteField("auto_verify", "true")
+	part, _ := mw.CreateFormFile("file", "ramesh_ration.txt")
+	_, _ = part.Write([]byte("Ration Card No: MP-SEH-991122\nName: Ramesh Patel"))
+	_ = mw.Close()
+
+	upReq := httptest.NewRequest(http.MethodPost, "/api/v1/citizens/"+store.DemoRameshCitizenID+"/documents", &upBody)
+	upReq.Header.Set("Content-Type", mw.FormDataContentType())
+	upReq.Header.Set("X-Demo-Role", "citizen")
+	upRec := httptest.NewRecorder()
+	r.ServeHTTP(upRec, upReq)
+	if upRec.Code != http.StatusCreated {
+		t.Fatalf("upload expected 201, got %d: %s", upRec.Code, upRec.Body.String())
+	}
+
+	body2, _ := json.Marshal(models.VoiceTurnRequest{
+		CitizenID:      store.DemoRameshCitizenID,
+		ConversationID: resp1.ConversationID,
+		Transcript:     "I uploaded ration card, apply now",
+		Language:       "mr-IN",
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/voice/turn", bytes.NewReader(body2))
+	req2.Header.Set("X-Demo-Role", "citizen")
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("turn2 expected 200, got %d", rec2.Code)
+	}
+	var resp2 models.VoiceTurnResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &resp2)
+	if len(resp2.MissingDocumentPrompts) != 0 {
+		t.Fatalf("expected 0 missing doc prompts after uploading ration_card, got %+v", resp2.MissingDocumentPrompts)
+	}
+	if resp2.ApplicationDraft == nil || resp2.ApplicationDraft.Status != "ready" {
+		t.Fatalf("expected ready ApplicationDraft after uploading missing ration_card, got %+v", resp2.ApplicationDraft)
+	}
+}

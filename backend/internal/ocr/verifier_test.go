@@ -76,3 +76,32 @@ func TestVerifyVaultConsistency_FlagsMismatchAndExpiry(t *testing.T) {
 		t.Fatalf("expected HIGH severity overall, got %s", ocr.HighestSeverity(warnings))
 	}
 }
+
+func TestParseOCRTextFieldsAndLineupCatalog(t *testing.T) {
+	raw := "Samagra Family ID: 104829315\nName: Sunita Devi\nCaste: OBC\nAadhaar: 1234 5678 9012"
+	docType, fields, _ := ocr.ParseOCRTextFields(raw, "scan.txt", "auto")
+	if docType != "samagra_id" {
+		t.Fatalf("expected detected docType samagra_id, got %q", docType)
+	}
+	if fields["samagra_id"] != "104829315" {
+		t.Fatalf("expected samagra_id 104829315, got %v", fields["samagra_id"])
+	}
+	if fields["masked_id_number"] != "XXXX-XXXX-9012" {
+		t.Fatalf("expected masked aadhaar XXXX-XXXX-9012, got %v", fields["masked_id_number"])
+	}
+
+	lineup := ocr.BuildCitizenLineup([]models.CitizenDocument{
+		{ID: "d1", DocType: "aadhaar", IsVerifiedByUser: true},
+		{ID: "d2", DocType: "samagra_id", IsVerifiedByUser: false},
+	})
+	if len(lineup) < 9 {
+		t.Fatalf("expected full document lineup >= 9 slots, got %d", len(lineup))
+	}
+	statusByType := map[string]string{}
+	for _, item := range lineup {
+		statusByType[item.DocType] = item.Status
+	}
+	if statusByType["aadhaar"] != "verified" || statusByType["samagra_id"] != "pending_verify" || statusByType["caste_certificate"] != "missing" {
+		t.Fatalf("unexpected lineup statuses: %+v", statusByType)
+	}
+}
