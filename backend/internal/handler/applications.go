@@ -1,0 +1,261 @@
+package handler
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/agent"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/middleware"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/pdf"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/store"
+	"github.com/go-chi/chi/v5"
+)
+
+// ApplicationHandler manages auto-filled drafts, manual review edits, PDF generation, and submissions.
+type ApplicationHandler struct {
+	Store store.Store
+}
+
+type autofillReq struct {
+	CitizenID      string         `json:"citizen_id"`
+	SchemeSlug     string         `json:"scheme_slug"`
+	ConversationID string         `json:"conversation_id,omitempty"`
+	ExtraAnswers   map[string]any `json:"extra_answers,omitempty"`
+}
+
+// Autofill handles POST /api/v1/applications/autofill.
+func (h *ApplicationHandler) Autofill(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+
+	var req autofillReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload", err.Error())
+		return
+	}
+	if strings.TrimSpace(req.CitizenID) == "" || strings.TrimSpace(req.SchemeSlug) == "" {
+		writeError(w, http.StatusBadRequest, "VALIDATION_ERROR", "citizen_id and scheme_slug are required", "")
+		return
+	}
+
+	citizenSummary, err := h.Store.GetCitizen(r.Context(), claims, req.CitizenID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	docs, err := h.Store.ListDocumentsByCitizen(r.Context(), claims, req.CitizenID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	scheme, err := h.Store.GetSchemeBySlug(r.Context(), req.SchemeSlug)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	var conv *models.Conversation
+	if req.ConversationID != "" {
+		conv, _ = h.Store.GetConversation(r.Context(), claims, req.ConversationID)
+	}
+
+	draft := agent.BuildApplicationDraft(&citizenSummary.Citizen, docs, scheme, conv, req.ExtraAnswers, claims.UserID, nil)
+	if err := h.Store.CreateApplication(r.Context(), draft); err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{"application": draft})
+}
+
+// List handles GET /api/v1/applications?citizen_id=&status=.
+func (h *ApplicationHandler) List(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	q := r.URL.Query()
+	apps, err := h.Store.ListApplications(r.Context(), claims, q.Get("citizen_id"), q.Get("status"))
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	if apps == nil {
+		apps = []models.Application{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"applications": apps})
+}
+
+// Get handles GET /api/v1/applications/{appId}.
+func (h *ApplicationHandler) Get(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	appID := chi.URLParam(r, "appId")
+	app, err := h.Store.GetApplication(r.Context(), claims, appID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"application": app})
+}
+
+type updateAppReq struct {
+	FormData map[string]any `json:"form_data"`
+}
+
+// Update handles PATCH /api/v1/applications/{appId}.
+func (h *ApplicationHandler) Update(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	appID := chi.URLParam(r, "appId")
+	app, err := h.Store.GetApplication(r.Context(), claims, appID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	if app.Status == "submitted" {
+		writeError(w, http.StatusConflict, "ALREADY_SUBMITTED", "Submitted applications cannot be modified", "")
+		return
+	}
+
+	var req updateAppReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload", err.Error())
+		return
+	}
+
+	if app.FormData == nil {
+		app.FormData = map[string]any{}
+	}
+	if app.FieldProvenance == nil {
+		app.FieldProvenance = map[string]models.ProvenanceEntry{}
+	}
+	for k, v := range req.FormData {
+		app.FormData[k] = v
+		app.FieldProvenance[k] = models.ProvenanceEntry{
+			Source:     "manual_preview_edit",
+			Confidence: 1.0,
+			Verified:   true,
+		}
+	}
+
+	citizenSummary, err := h.Store.GetCitizen(r.Context(), claims, app.CitizenID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	docs, _ := h.Store.ListDocumentsByCitizen(r.Context(), claims, app.CitizenID)
+	scheme, err := h.Store.GetSchemeBySlug(r.Context(), app.SchemeSlug)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	agent.RecomputeApplicationRisks(&citizenSummary.Citizen, docs, scheme, app)
+	if err := h.Store.UpdateApplication(r.Context(), app); err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"application": app})
+}
+
+type submitReq struct {
+	AcknowledgeMediumRisk bool `json:"acknowledge_medium_risk"`
+}
+
+// Submit handles POST /api/v1/applications/{appId}/submit.
+func (h *ApplicationHandler) Submit(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	appID := chi.URLParam(r, "appId")
+	app, err := h.Store.GetApplication(r.Context(), claims, appID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	if app.Status == "submitted" {
+		writeJSON(w, http.StatusOK, map[string]any{"application": app})
+		return
+	}
+
+	var req submitReq
+	if r.ContentLength > 0 {
+		_ = decodeJSON(r, &req)
+	}
+
+	if len(app.MissingRequiredFields) > 0 {
+		writeError(w, http.StatusUnprocessableEntity, "MISSING_REQUIRED_FIELDS", "Complete missing required fields before submitting", strings.Join(app.MissingRequiredFields, ", "))
+		return
+	}
+	if app.RiskLevel == "HIGH" {
+		writeError(w, http.StatusUnprocessableEntity, "HIGH_REJECTION_RISK", "Resolve HIGH severity risks (expired/missing documents or eligibility cap) before submission", "")
+		return
+	}
+	if app.RiskLevel == "MEDIUM" && !req.AcknowledgeMediumRisk {
+		writeError(w, http.StatusUnprocessableEntity, "MEDIUM_RISK_CONFIRMATION_REQUIRED", "Confirm medium-severity warnings (e.g. minor name mismatch) by setting acknowledge_medium_risk=true", "")
+		return
+	}
+
+	now := time.Now().UTC()
+	app.Status = "submitted"
+	app.SubmittedAt = &now
+	app.TrackingRef = agent.GenerateTrackingRef(app.SchemeSlug, app.ID)
+
+	if err := h.Store.UpdateApplication(r.Context(), app); err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"application": app})
+}
+
+// DownloadPDF handles GET /api/v1/applications/{appId}/pdf.
+func (h *ApplicationHandler) DownloadPDF(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	appID := chi.URLParam(r, "appId")
+	app, err := h.Store.GetApplication(r.Context(), claims, appID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	citizenSummary, err := h.Store.GetCitizen(r.Context(), claims, app.CitizenID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	scheme, err := h.Store.GetSchemeBySlug(r.Context(), app.SchemeSlug)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	pdfBytes, err := pdf.RenderApplicationSummary(&citizenSummary.Citizen, scheme, app)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "PDF_RENDER_FAILED", "Could not generate PDF summary", err.Error())
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="jansahayak-%s.pdf"`, app.SchemeSlug))
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(pdfBytes)
+}

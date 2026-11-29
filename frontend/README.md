@@ -1,22 +1,20 @@
-# JanSahayak Frontend (Next.js + Voice UI + CSC Dashboard)
+# JanSahayak Frontend (Next.js App Router)
 
-This directory is reserved for the **Frontend Partner** (`feat/frontend-*` branches).
+Interactive workbench and citizen/CSC test console connected to the Go backend API (`http://localhost:8080` by default).
 
-## Responsibilities
-- **Citizen Mode**:
-  - Hindi / English Voice Orb (Browser `Web Speech API` + `MediaRecorder` audio fallback)
-  - Conversational Eligibility Cards with RAG guideline citations & audio readout (`speechSynthesis`)
-  - **My Document Vault** (Upload Aadhaar, Bank Passbook, Income/Caste/Land certificates beforehand -> review & verify extracted OCR fields once)
-  - **Zero-Typing Form Preview** showing field provenance badges (`From Aadhaar`, `From Bank Passbook`, `From Voice`) + PDF download & Submit
-- **CSC / Jan Seva Kendra Mode**:
-  - Citizen directory & active citizen switcher
-  - Concurrent batch document upload (`POST /api/v1/csc/batch-upload`)
-  - Pre-submission Rejection Risk badges (`LOW`, `MEDIUM`, `HIGH`)
+## Implemented Views (`src/app/page.tsx`)
+1. **Voice Copilot & RAG**: Hindi (`hi-IN`) / English (`en-IN`) Web Speech API voice input, `MediaRecorder` audio fallback (`POST /api/v1/voice/turn-audio`), TTS playback (`speechSynthesis`), matched scheme cards with pre-uploaded vault indicators & RAG citations.
+2. **Document Vault**: Upload Aadhaar, Bank Passbook, Land Record, Income Certificate once (`POST /api/v1/citizens/{id}/documents`), inspect OCR JSON + Aadhaar masking, verify/merge fields, and view cross-document warnings.
+3. **Form Preview & PDF**: Auto-fill from Document Vault (`POST /api/v1/applications/autofill`), inspect field provenance badges, edit fields, submit application (`POST /api/v1/applications/{id}/submit`), and download PDF summary (`GET /api/v1/applications/{id}/pdf`).
+4. **CSC Batch Dashboard**: Operator KPIs, applicant risk queue (`GET /api/v1/csc/dashboard`), and concurrent multi-file upload (`POST /api/v1/csc/batch-upload`).
+5. **RAG Vector Explorer**: Direct similarity search tester (`GET /api/v1/rag/search`).
 
-## API Contract & Setup
-1. See [`../docs/TRD.md`](../docs/TRD.md) Section 7 for the **Frozen API Contract**.
-2. Create your Next.js app in `frontend/`:
-   ```bash
-   npx create-next-app@latest . --typescript --tailwind --eslint --app
-   ```
-3. Copy `../.env.example` values for `NEXT_PUBLIC_*` into `frontend/.env.local`.
+## Local Setup
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+On Windows PowerShell if `npm.ps1` is blocked by ExecutionPolicy, use `npm.cmd install` and `npm.cmd run dev`.
