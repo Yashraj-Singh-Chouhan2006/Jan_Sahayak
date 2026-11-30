@@ -20,10 +20,12 @@ import type {
 type TabKey = "voice" | "vault" | "form" | "csc" | "rag";
 
 interface ChatMessage {
+  id: string;
   role: "user" | "assistant";
   primary: string;
   en?: string;
   speechText?: string;
+  langCode?: string;
   langLabel?: string;
 }
 
@@ -75,6 +77,12 @@ export default function JanSahayakWorkbench() {
   const [lastVoiceResp, setLastVoiceResp] = useState<VoiceTurnResponse | null>(null);
   const [listening, setListening] = useState(false);
   const [recordingAudio, setRecordingAudio] = useState(false);
+  const [autoSpeak, setAutoSpeak] = useState<boolean>(true);
+  const [ttsState, setTtsState] = useState<"idle" | "playing" | "paused">("idle");
+  const [ttsMsgId, setTtsMsgId] = useState<string | null>(null);
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [activeVoiceName, setActiveVoiceName] = useState<string>("");
+  const speechSessionRef = useRef<number>(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
 
@@ -157,6 +165,20 @@ export default function JanSahayakWorkbench() {
   }, [role, loadBaseData]);
 
   useEffect(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    const syncVoices = () => {
+      const loaded = window.speechSynthesis.getVoices();
+      if (loaded.length > 0) setVoices(loaded);
+    };
+    syncVoices();
+    window.speechSynthesis.onvoiceschanged = syncVoices;
+    return () => {
+      window.speechSynthesis.cancel();
+      window.speechSynthesis.onvoiceschanged = null;
+    };
+  }, []);
+
+  useEffect(() => {
     if (selectedCitizenId) {
       setConversationId(undefined);
       setChatHistory([]);
@@ -193,12 +215,141 @@ export default function JanSahayakWorkbench() {
     }
   }, [tab, loadCSC]);
 
-  const speakText = (text: string) => {
+  const pickBestVoice = useCallback(
+    (targetLang: string, sentence: string): SpeechSynthesisVoice | null => {
+      if (voices.length === 0) return null;
+      const hasIndicScript = /[\u0900-\u0DFF]/.test(sentence);
+      const hasDevanagari = /[\u0900-\u097F]/.test(sentence);
+
+      const scoreVoice = (v: SpeechSynthesisVoice, desiredPrefixes: string[]) => {
+        const vl = v.lang.toLowerCase();
+        const vn = v.name.toLowerCase();
+        let score = 0;
+        for (let i = 0; i < desiredPrefixes.length; i++) {
+          const pfx = desiredPrefixes[i].toLowerCase();
+          if (vl === pfx) {
+            score += 100 - i * 15;
+            break;
+          } else if (vl.startsWith(pfx.split("-")[0])) {
+            score += 60 - i * 10;
+            break;
+          }
+        }
+        if (score === 0) return 0;
+        if (vn.includes("natural") || vn.includes("google") || vn.includes("online")) score += 20;
+        if (vn.includes("microsoft")) score += 10;
+        return score;
+      };
+
+      const desired = !hasIndicScript
+        ? [targetLang.startsWith("en") ? targetLang : "en-IN", "en-IN", "en-GB", "en-US"]
+        : hasDevanagari
+        ? [targetLang, "hi-IN"]
+        : [targetLang, "hi-IN", "en-IN"];
+
+      let best: SpeechSynthesisVoice | null = null;
+      let bestScore = 0;
+      for (const v of voices) {
+        const sc = scoreVoice(v, desired);
+        if (sc > bestScore) {
+          bestScore = sc;
+          best = v;
+        }
+      }
+      return best;
+    },
+    [voices]
+  );
+
+  const stopSpeech = useCallback(() => {
+    speechSessionRef.current += 1;
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    setTtsState("idle");
+    setTtsMsgId(null);
+  }, []);
+
+  const pauseSpeech = useCallback(() => {
     if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-    window.speechSynthesis.cancel();
-    const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = lang;
-    window.speechSynthesis.speak(utter);
+    window.speechSynthesis.pause();
+    setTtsState("paused");
+  }, []);
+
+  const resumeSpeech = useCallback(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    window.speechSynthesis.resume();
+    setTtsState("playing");
+  }, []);
+
+  const playSpeech = useCallback(
+    (rawText: string, msgId: string, targetLang: string) => {
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+      const text = rawText.trim();
+      if (!text) return;
+
+      speechSessionRef.current += 1;
+      const sessionId = speechSessionRef.current;
+      window.speechSynthesis.cancel();
+
+      // Chunk by sentence delimiters so Pause/Resume works smoothly and Chrome doesn't time out.
+      const sentences = text
+        .split(/(?<=[.।!?])\s+|\n+/)
+        .map((s) => s.trim())
+        .filter((s) => s.length > 0);
+      if (sentences.length === 0) return;
+
+      setTtsState("playing");
+      setTtsMsgId(msgId);
+
+      let idx = 0;
+      const speakNext = () => {
+        if (speechSessionRef.current !== sessionId) return;
+        if (idx >= sentences.length) {
+          setTtsState("idle");
+          setTtsMsgId(null);
+          return;
+        }
+        const chunk = sentences[idx++];
+        const utter = new SpeechSynthesisUtterance(chunk);
+        const voice = pickBestVoice(targetLang, chunk);
+        if (voice) {
+          utter.voice = voice;
+          utter.lang = voice.lang;
+          setActiveVoiceName(`${voice.name} (${voice.lang})`);
+        } else {
+          utter.lang = /[\u0900-\u0DFF]/.test(chunk) ? targetLang : "en-IN";
+          setActiveVoiceName(`Default (${utter.lang})`);
+        }
+        utter.rate = 0.96;
+        utter.pitch = 1.0;
+        utter.onend = () => {
+          if (speechSessionRef.current === sessionId) {
+            speakNext();
+          }
+        };
+        utter.onerror = () => {
+          if (speechSessionRef.current === sessionId) {
+            setTtsState("idle");
+            setTtsMsgId(null);
+          }
+        };
+        window.speechSynthesis.speak(utter);
+      };
+
+      speakNext();
+    },
+    [pickBestVoice]
+  );
+
+  const togglePlayPauseMsg = (msgId: string, text: string, msgLang: string) => {
+    if (ttsMsgId === msgId && ttsState === "playing") {
+      pauseSpeech();
+    } else if (ttsMsgId === msgId && ttsState === "paused") {
+      resumeSpeech();
+    } else {
+      playSpeech(text, msgId, msgLang);
+    }
   };
 
   const handleSendVoiceTurn = async (textOverride?: string) => {
@@ -207,7 +358,8 @@ export default function JanSahayakWorkbench() {
     setBusy(true);
     setErrorBanner("");
     try {
-      setChatHistory((prev) => [...prev, { role: "user", primary: text }]);
+      const userMsgId = `u-${Date.now()}`;
+      setChatHistory((prev) => [...prev, { id: userMsgId, role: "user", primary: text }]);
       setTranscriptInput("");
       const resp = await api.voiceTurn(role, {
         citizen_id: selectedCitizenId,
@@ -217,16 +369,24 @@ export default function JanSahayakWorkbench() {
       });
       setConversationId(resp.conversation_id);
       setLastVoiceResp(resp);
+      const spokenPayload = resp.speech_text || resp.reply_localized || resp.reply_hi;
+      const respLang = resp.language || lang;
+      const assistantId = `a-${Date.now()}`;
       setChatHistory((prev) => [
         ...prev,
         {
+          id: assistantId,
           role: "assistant",
           primary: resp.reply_localized || resp.reply_hi,
           en: resp.reply_en,
-          speechText: resp.speech_text,
-          langLabel: resp.language_label || resp.language,
+          speechText: spokenPayload,
+          langCode: respLang,
+          langLabel: resp.language_label || respLang,
         },
       ]);
+      if (autoSpeak && spokenPayload) {
+        playSpeech(spokenPayload, assistantId, respLang);
+      }
       if (resp.application_draft) {
         setActiveApp(resp.application_draft);
         await loadCitizenDetails(role, selectedCitizenId);
@@ -315,17 +475,25 @@ export default function JanSahayakWorkbench() {
           );
           setConversationId(resp.conversation_id);
           setLastVoiceResp(resp);
+          const spokenPayload = resp.speech_text || resp.reply_localized || resp.reply_hi;
+          const respLang = resp.language || lang;
+          const assistantId = `a-${Date.now()}`;
           setChatHistory((prev) => [
             ...prev,
-            { role: "user", primary: resp.transcribed_text || "[Audio Clip]" },
+            { id: `u-${Date.now()}`, role: "user", primary: resp.transcribed_text || "[Audio Clip]" },
             {
+              id: assistantId,
               role: "assistant",
               primary: resp.reply_localized || resp.reply_hi,
               en: resp.reply_en,
-              speechText: resp.speech_text,
-              langLabel: resp.language_label || resp.language,
+              speechText: spokenPayload,
+              langCode: respLang,
+              langLabel: resp.language_label || respLang,
             },
           ]);
+          if (autoSpeak && spokenPayload) {
+            playSpeech(spokenPayload, assistantId, respLang);
+          }
           if (resp.application_draft) {
             setActiveApp(resp.application_draft);
             await loadCitizenDetails(role, selectedCitizenId);
@@ -712,19 +880,34 @@ export default function JanSahayakWorkbench() {
                     </div>
                   )}
                   {m.speechText && (
-                    <button
-                      className="btn"
-                      style={{ marginTop: 6, padding: "4px 9px", fontSize: "0.76rem" }}
-                      onClick={() => speakText(m.speechText!)}
-                    >
-                      Play Voice ({lang})
-                    </button>
+                    <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
+                      <button
+                        className="btn"
+                        style={{ padding: "4px 10px", fontSize: "0.76rem" }}
+                        onClick={() => togglePlayPauseMsg(m.id, m.speechText!, m.langCode || lang)}
+                      >
+                        {ttsMsgId === m.id && ttsState === "playing"
+                          ? "Pause"
+                          : ttsMsgId === m.id && ttsState === "paused"
+                          ? "Resume"
+                          : `Play (${m.langCode || lang})`}
+                      </button>
+                      {ttsMsgId === m.id && ttsState !== "idle" && (
+                        <button
+                          className="btn btn-danger"
+                          style={{ padding: "4px 10px", fontSize: "0.76rem" }}
+                          onClick={stopSpeech}
+                        >
+                          Stop
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               ))}
             </div>
 
-            <div style={{ display: "flex", gap: 8, marginBottom: 10 }}>
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginBottom: 10, alignItems: "center" }}>
               <button className="btn btn-primary" onClick={startWebSpeech} disabled={busy || listening}>
                 {listening ? "Listening..." : `Speak (${activeLanguage?.native_name || lang})`}
               </button>
@@ -735,7 +918,34 @@ export default function JanSahayakWorkbench() {
               >
                 {recordingAudio ? "Stop & Send Audio" : "Record Audio Fallback"}
               </button>
+              <button
+                className={`btn ${autoSpeak ? "btn-accent" : ""}`}
+                onClick={() => setAutoSpeak((v) => !v)}
+                type="button"
+              >
+                Auto-Speak: {autoSpeak ? "ON" : "OFF"}
+              </button>
+              {ttsState === "playing" && (
+                <button className="btn" onClick={pauseSpeech} type="button">
+                  Pause Voice
+                </button>
+              )}
+              {ttsState === "paused" && (
+                <button className="btn btn-primary" onClick={resumeSpeech} type="button">
+                  Resume Voice
+                </button>
+              )}
+              {ttsState !== "idle" && (
+                <button className="btn btn-danger" onClick={stopSpeech} type="button">
+                  Stop
+                </button>
+              )}
             </div>
+            {activeVoiceName && (
+              <div style={{ fontSize: "0.76rem", color: "var(--muted)", marginBottom: 8 }}>
+                Active Voice Engine: {activeVoiceName}
+              </div>
+            )}
 
             <form
               onSubmit={(e) => {

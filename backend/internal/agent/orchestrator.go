@@ -211,6 +211,11 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 			replyLoc = decision.ReplyHi
 		}
 	}
+	rawSpeech := strings.TrimSpace(decision.SpeechText)
+	if rawSpeech == "" {
+		rawSpeech = replyLoc
+	}
+	cleanSpeech := i18n.BuildCleanSpeechText(langSpec.Code, rawSpeech)
 
 	return &models.VoiceTurnResponse{
 		ConversationID:         conv.ID,
@@ -220,7 +225,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		ReplyLocalized:         replyLoc,
 		ReplyHi:                decision.ReplyHi,
 		ReplyEn:                decision.ReplyEn,
-		SpeechText:             decision.SpeechText,
+		SpeechText:             cleanSpeech,
 		MatchedSchemes:         decision.MatchedSchemes,
 		FollowUpQuestions:      decision.FollowUpQuestions,
 		MissingDocumentPrompts: missingPrompts,

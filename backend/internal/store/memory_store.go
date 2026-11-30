@@ -378,7 +378,7 @@ func (m *MemoryStore) CreateCitizen(_ context.Context, citizen *models.Citizen) 
 	if citizen.ProfileProvenance == nil {
 		citizen.ProfileProvenance = map[string]models.ProvenanceEntry{}
 	}
-	m.citizens[citizen.ID] = *citizen
+	m.citizens[citizen.ID] = cloneCitizen(*citizen)
 	return nil
 }
 
@@ -424,7 +424,7 @@ func (m *MemoryStore) UpdateCitizen(_ context.Context, claims models.UserClaims,
 		return ErrForbidden
 	}
 	citizen.UpdatedAt = time.Now().UTC()
-	m.citizens[citizen.ID] = *citizen
+	m.citizens[citizen.ID] = cloneCitizen(*citizen)
 	return nil
 }
 
@@ -657,13 +657,30 @@ func (m *MemoryStore) buildCitizenSummaryLocked(c models.Citizen) models.Citizen
 
 	warnings := ocr.VerifyVaultConsistency(docs, time.Now().UTC())
 	return models.CitizenSummary{
-		Citizen:             c,
+		Citizen:             cloneCitizen(c),
 		DocumentCount:       len(docs),
 		VerifiedDocCount:    verifiedCount,
 		UploadedDocTypes:    docTypes,
 		ValidationWarnings:  warnings,
 		HighestRiskSeverity: ocr.HighestSeverity(warnings),
 	}
+}
+
+func cloneCitizen(c models.Citizen) models.Citizen {
+	out := c
+	if c.ProfileData != nil {
+		out.ProfileData = make(map[string]any, len(c.ProfileData))
+		for k, v := range c.ProfileData {
+			out.ProfileData[k] = v
+		}
+	}
+	if c.ProfileProvenance != nil {
+		out.ProfileProvenance = make(map[string]models.ProvenanceEntry, len(c.ProfileProvenance))
+		for k, v := range c.ProfileProvenance {
+			out.ProfileProvenance[k] = v
+		}
+	}
+	return out
 }
 
 func canAccessCitizen(claims models.UserClaims, c models.Citizen) bool {

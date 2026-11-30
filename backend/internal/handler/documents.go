@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/gemini"
@@ -24,9 +25,10 @@ const maxDocumentSizeBytes = 10 << 20 // 10 MB
 
 // DocumentHandler manages Document Vault uploads, OCR extraction, and user verification.
 type DocumentHandler struct {
-	Store   store.Store
-	AI      gemini.AIClient
-	Storage storage.ObjectStorage
+	Store          store.Store
+	AI             gemini.AIClient
+	Storage        storage.ObjectStorage
+	profileMergeMu sync.Mutex
 }
 
 // Upload handles POST /api/v1/citizens/{citizenId}/documents.
@@ -87,8 +89,7 @@ func (h *DocumentHandler) ProcessAndSaveDocument(
 	docTypeHint string,
 	autoVerify bool,
 ) (*models.CitizenDocument, []models.ValidationWarning, error) {
-	citizenSummary, err := h.Store.GetCitizen(ctx, claims, citizenID)
-	if err != nil {
+	if _, err := h.Store.GetCitizen(ctx, claims, citizenID); err != nil {
 		return nil, nil, err
 	}
 
@@ -143,10 +144,8 @@ func (h *DocumentHandler) ProcessAndSaveDocument(
 	vaultWarnings := ocr.VerifyVaultConsistency(allDocs, time.Now().UTC())
 
 	// Auto-merge high-confidence fields when autoVerify is true or citizen profile lacks them yet.
-	if autoVerify || len(citizenSummary.ProfileData) <= 3 {
-		mergeDocumentIntoCitizenProfile(&citizenSummary.Citizen, doc, autoVerify)
-		_ = h.Store.UpdateCitizen(ctx, claims, &citizenSummary.Citizen)
-	}
+	// Serialized under profileMergeMu so concurrent batch workers do not lose updates.
+	h.mergeAndSaveCitizenProfile(ctx, claims, citizenID, doc, autoVerify, !autoVerify)
 
 	return doc, vaultWarnings, nil
 }
@@ -218,11 +217,7 @@ func (h *DocumentHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Merge verified fields into citizen profile for autonomous zero-reupload autofill.
-	citizenSummary, err := h.Store.GetCitizen(r.Context(), claims, doc.CitizenID)
-	if err == nil {
-		mergeDocumentIntoCitizenProfile(&citizenSummary.Citizen, doc, true)
-		_ = h.Store.UpdateCitizen(r.Context(), claims, &citizenSummary.Citizen)
-	}
+	h.mergeAndSaveCitizenProfile(r.Context(), claims, doc.CitizenID, doc, true, false)
 
 	docs, _ := h.Store.ListDocumentsByCitizen(r.Context(), claims, doc.CitizenID)
 	vaultWarnings := ocr.VerifyVaultConsistency(docs, time.Now().UTC())
@@ -281,6 +276,27 @@ func (h *DocumentHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true, "id": docID})
+}
+
+func (h *DocumentHandler) mergeAndSaveCitizenProfile(
+	ctx context.Context,
+	claims models.UserClaims,
+	citizenID string,
+	doc *models.CitizenDocument,
+	verified, onlyIfSparse bool,
+) {
+	h.profileMergeMu.Lock()
+	defer h.profileMergeMu.Unlock()
+
+	citizenSummary, err := h.Store.GetCitizen(ctx, claims, citizenID)
+	if err != nil {
+		return
+	}
+	if onlyIfSparse && len(citizenSummary.ProfileData) > 3 {
+		return
+	}
+	mergeDocumentIntoCitizenProfile(&citizenSummary.Citizen, doc, verified)
+	_ = h.Store.UpdateCitizen(ctx, claims, &citizenSummary.Citizen)
 }
 
 func mergeDocumentIntoCitizenProfile(citizen *models.Citizen, doc *models.CitizenDocument, verified bool) {

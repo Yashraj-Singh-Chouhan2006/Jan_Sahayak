@@ -1,0 +1,247 @@
+package i18n
+
+import (
+	"fmt"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+var (
+	urlRegex          = regexp.MustCompile(`https?://\S+`)
+	rupeeAmountRegex  = regexp.MustCompile(`(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\+?`)
+	commaNumberRegex  = regexp.MustCompile(`\b([0-9]{1,3}(?:,[0-9]{2,3})+)\+?`)
+	plainBigNumRegex  = regexp.MustCompile(`\b([1-9][0-9]{2,7})\b`)
+	bracketTagRegex   = regexp.MustCompile(`^\[[^\]]+\]\s*`)
+	maskedAadhaarRe   = regexp.MustCompile(`XXXX-XXXX-(\d{4})`)
+	multiSpaceRegex   = regexp.MustCompile(`\s+`)
+)
+
+// BuildCleanSpeechText prepares natural, TTS-friendly text in the target language:
+// removes raw URLs/markdown/brackets, expands doc_type slugs into spoken names,
+// and converts Indian comma numbers & rupee amounts into full spoken cardinal words
+// so browser TTS never reads amounts digit-by-digit.
+func BuildCleanSpeechText(langCode, raw string) string {
+	l := NormalizeLanguage(langCode).Code
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+
+	// Remove synthetic "[मराठी] " tag prefix if present.
+	s = bracketTagRegex.ReplaceAllString(s, "")
+	// Replace URLs cleanly so TTS doesn't spell "h t t p s colon slash slash".
+	if l == "hi-IN" {
+		s = urlRegex.ReplaceAllString(s, "आधिकारिक पोर्टल")
+	} else {
+		s = urlRegex.ReplaceAllString(s, "the official portal")
+	}
+
+	s = maskedAadhaarRe.ReplaceAllStringFunc(s, func(m string) string {
+		sub := maskedAadhaarRe.FindStringSubmatch(m)
+		if len(sub) == 2 {
+			if l == "hi-IN" {
+				return "अंतिम अंक " + sub[1]
+			}
+			return "ending in " + sub[1]
+		}
+		return m
+	})
+
+	// Replace internal doc_type slugs with spoken labels before removing underscores.
+	for _, dt := range []string{
+		"bank_passbook", "income_certificate", "caste_certificate",
+		"land_record", "ration_card", "samagra_id", "domicile_certificate",
+		"aadhaar", "pan", "photo",
+	} {
+		if strings.Contains(s, dt) {
+			s = strings.ReplaceAll(s, dt, DocLabelLocalized(l, dt))
+		}
+	}
+
+	// Expand rupee amounts ("₹6,000", "₹2,50,000", "₹1,20,000") into full spoken words.
+	s = rupeeAmountRegex.ReplaceAllStringFunc(s, func(match string) string {
+		sub := rupeeAmountRegex.FindStringSubmatch(match)
+		if len(sub) < 2 {
+			return match
+		}
+		cleanNum := strings.ReplaceAll(sub[1], ",", "")
+		if intPart, _, hasDot := strings.Cut(cleanNum, "."); hasDot {
+			cleanNum = intPart
+		}
+		n, err := strconv.ParseInt(cleanNum, 10, 64)
+		if err != nil {
+			return match
+		}
+		if l == "hi-IN" {
+			return numberToHindiIndianWords(n) + " रुपये"
+		}
+		return numberToEnglishIndianWords(n) + " rupees"
+	})
+
+	// Expand other comma-formatted numbers like "2,066+" or "2,50,000".
+	s = commaNumberRegex.ReplaceAllStringFunc(s, func(match string) string {
+		hasPlus := strings.HasSuffix(match, "+")
+		cleanNum := strings.TrimSuffix(strings.ReplaceAll(match, ",", ""), "+")
+		n, err := strconv.ParseInt(cleanNum, 10, 64)
+		if err != nil {
+			return match
+		}
+		var words string
+		if l == "hi-IN" {
+			words = numberToHindiIndianWords(n)
+			if hasPlus {
+				words += " से अधिक"
+			}
+		} else {
+			words = numberToEnglishIndianWords(n)
+			if hasPlus {
+				words = "over " + words
+			}
+		}
+		return words
+	})
+
+	// Convert standalone 3-to-8-digit numbers (excluding 4-digit years like 2024..2030) to spoken words
+	// so TTS engines never spell numbers like "6000" or "72000" digit-by-digit.
+	s = plainBigNumRegex.ReplaceAllStringFunc(s, func(match string) string {
+		n, err := strconv.ParseInt(match, 10, 64)
+		if err != nil {
+			return match
+		}
+		// Leave modern calendar years (1950-2035) as natural year digits if <= 4 digits.
+		if n >= 1950 && n <= 2035 {
+			return match
+		}
+		if l == "hi-IN" {
+			return numberToHindiIndianWords(n)
+		}
+		return numberToEnglishIndianWords(n)
+	})
+
+	replacer := strings.NewReplacer(
+		"**", "",
+		"•", ". ",
+		"[", "",
+		"]", "",
+		"|", ", ",
+		"—", ", ",
+		"(", ", ",
+		")", ", ",
+		"\n", ". ",
+		"/", " ",
+		"_", " ",
+	)
+	s = replacer.Replace(s)
+	s = strings.ReplaceAll(s, "..", ".")
+	s = multiSpaceRegex.ReplaceAllString(s, " ")
+	return strings.TrimSpace(s)
+}
+
+func numberToEnglishIndianWords(n int64) string {
+	if n == 0 {
+		return "zero"
+	}
+	if n < 0 {
+		return "minus " + numberToEnglishIndianWords(-n)
+	}
+
+	var parts []string
+	if n >= 10000000 {
+		crores := n / 10000000
+		parts = append(parts, belowThousandEnglish(crores)+" crore")
+		n %= 10000000
+	}
+	if n >= 100000 {
+		lakhs := n / 100000
+		parts = append(parts, belowThousandEnglish(lakhs)+" lakh")
+		n %= 100000
+	}
+	if n >= 1000 {
+		thousands := n / 1000
+		parts = append(parts, belowThousandEnglish(thousands)+" thousand")
+		n %= 1000
+	}
+	if n > 0 {
+		parts = append(parts, belowThousandEnglish(n))
+	}
+	return strings.Join(parts, " ")
+}
+
+func belowThousandEnglish(n int64) string {
+	ones := []string{
+		"", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
+		"ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen",
+	}
+	tens := []string{"", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"}
+
+	var parts []string
+	if n >= 100 {
+		parts = append(parts, ones[n/100]+" hundred")
+		n %= 100
+	}
+	if n >= 20 {
+		t := tens[n/10]
+		if n%10 > 0 {
+			t += " " + ones[n%10]
+		}
+		parts = append(parts, t)
+	} else if n > 0 {
+		parts = append(parts, ones[n])
+	}
+	return strings.Join(parts, " ")
+}
+
+func numberToHindiIndianWords(n int64) string {
+	if n == 0 {
+		return "शून्य"
+	}
+	if n < 0 {
+		return numberToHindiIndianWords(-n)
+	}
+
+	var parts []string
+	if n >= 10000000 {
+		c := n / 10000000
+		parts = append(parts, belowHundredHindi(c)+" करोड़")
+		n %= 10000000
+	}
+	if n >= 100000 {
+		l := n / 100000
+		parts = append(parts, belowHundredHindi(l)+" लाख")
+		n %= 100000
+	}
+	if n >= 1000 {
+		k := n / 1000
+		parts = append(parts, belowHundredHindi(k)+" हजार")
+		n %= 1000
+	}
+	if n >= 100 {
+		h := n / 100
+		parts = append(parts, belowHundredHindi(h)+" सौ")
+		n %= 100
+	}
+	if n > 0 {
+		parts = append(parts, belowHundredHindi(n))
+	}
+	return strings.Join(parts, " ")
+}
+
+func belowHundredHindi(n int64) string {
+	words := []string{
+		"", "एक", "दो", "तीन", "चार", "पाँच", "छह", "सात", "आठ", "नौ",
+		"दस", "ग्यारह", "बारह", "तेरह", "चौदह", "पंद्रह", "सोलह", "सत्रह", "अठारह", "उन्नीस",
+		"बीस", "इक्कीस", "बाईस", "तेईस", "चौबीस", "पच्चीस", "छब्बीस", "सत्ताईस", "अट्ठाईस", "उनतीस",
+		"तीस", "इकतीस", "बत्तीस", "तैंतीस", "चौंतीस", "पैंतीस", "छत्तीस", "सैंतीस", "अड़तीस", "उनतालीस",
+		"चालीस", "इकतालीस", "बयालीस", "तैंतालीस", "चवालीस", "पैंतालीस", "छियालीस", "सैंतालीस", "अड़तालीस", "उनचास",
+		"पचास", "इक्यावन", "बावन", "तिरपन", "चौवन", "पचपन", "छप्पन", "सत्तावन", "अट्ठावन", "उनसठ",
+		"साठ", "इकसठ", "बासठ", "तिरसठ", "चौंसठ", "पैंसठ", "छियासठ", "सड़सठ", "अड़सठ", "उनहत्तर",
+		"सत्तर", "इकहत्तर", "बहत्तर", "तिहत्तर", "चौहत्तर", "पचहत्तर", "छिहत्तर", "सतहत्तर", "अठहत्तर", "उनासी",
+		"अस्सी", "इक्यासी", "बयासी", "तिरासी", "चौरासी", "पचासी", "छियासी", "सत्तासी", "अट्ठासी", "नवासी",
+		"नब्बे", "इक्यानबे", "बानबे", "तिरानबे", "चौरानबे", "पचानबे", "छियानबे", "सत्तानबे", "अट्ठानबे", "निन्यानबे",
+	}
+	if n >= 0 && int(n) < len(words) {
+		return words[n]
+	}
+	return fmt.Sprintf("%d", n)
+}
