@@ -3,6 +3,7 @@ package rag_test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/gemini"
@@ -11,21 +12,22 @@ import (
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/store"
 )
 
-func TestIngestAndRetrieveAllFiveSchemes(t *testing.T) {
+func TestIngestAndRetrieveAllFiveSchemesAndMySchemeCorpus(t *testing.T) {
 	ctx := context.Background()
 	mem := store.NewMemoryStore()
 	ai := gemini.NewDemoFallbackClient(1536)
 
 	schemesDir := filepath.Join("..", "..", "data", "schemes")
-	nSchemes, nChunks, err := rag.IngestSchemesDir(ctx, schemesDir, ai, mem)
+	mySchemePath := rag.ResolveMySchemeDatasetPath()
+	nSchemes, nChunks, err := rag.IngestFullKnowledgeBase(ctx, schemesDir, mySchemePath, ai, mem, 0)
 	if err != nil {
-		t.Fatalf("IngestSchemesDir failed: %v", err)
+		t.Fatalf("IngestFullKnowledgeBase failed: %v", err)
 	}
-	if nSchemes != 5 {
-		t.Fatalf("expected 5 schemes ingested, got %d", nSchemes)
+	if mySchemePath != "" && nSchemes < 2000 {
+		t.Fatalf("expected >= 2000 MyScheme + flagship schemes ingested, got %d", nSchemes)
 	}
 	if nChunks < 15 {
-		t.Fatalf("expected >= 15 chunks across 5 schemes, got %d", nChunks)
+		t.Fatalf("expected >= 15 chunks, got %d", nChunks)
 	}
 
 	retriever := rag.NewRetriever(ai, mem)
@@ -56,6 +58,22 @@ func TestIngestAndRetrieveAllFiveSchemes(t *testing.T) {
 			if chunks[0].SchemeSlug != tc.expectedSlug {
 				t.Fatalf("top chunk slug = %q, want %q (top section=%q, sim=%.3f)",
 					chunks[0].SchemeSlug, tc.expectedSlug, chunks[0].SectionTitle, chunks[0].Similarity)
+			}
+		})
+	}
+
+	if mySchemePath != "" {
+		t.Run("real myscheme scholarship query", func(t *testing.T) {
+			chunks, err := retriever.RetrieveContext(ctx, &models.Citizen{StateCode: "MP"}, "post matric scholarship scheduled caste student", "", 5)
+			if err != nil {
+				t.Fatalf("RetrieveContext error: %v", err)
+			}
+			if len(chunks) == 0 {
+				t.Fatalf("expected real scholarship chunks from MyScheme dataset, got 0")
+			}
+			joined := strings.ToLower(chunks[0].SchemeNameEn + " " + chunks[0].Content)
+			if !strings.Contains(joined, "scholarship") {
+				t.Fatalf("expected top match to relate to scholarship, got %q (%q)", chunks[0].SchemeNameEn, chunks[0].SchemeSlug)
 			}
 		})
 	}

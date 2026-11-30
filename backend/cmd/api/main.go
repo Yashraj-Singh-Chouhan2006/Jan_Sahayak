@@ -23,7 +23,7 @@ func main() {
 	ctx := context.Background()
 	cfg := config.Load()
 
-	// 1. Initialize AI client (Live Gemini API if GEMINI_API_KEY set, else deterministic Demo fallback)
+	// 1. Initialize AI client (Live Gemini API if GEMINI_API_KEY set, else local OCR + RAG fallback)
 	var ai gemini.AIClient
 	if cfg.GeminiAPIKey != "" {
 		live, err := gemini.NewLiveGeminiClient(
@@ -42,8 +42,9 @@ func main() {
 		ai = gemini.NewDemoFallbackClient(cfg.GeminiEmbeddingDim)
 	}
 
-	// 2. Initialize Store (Supabase Postgres+pgvector if SUPABASE_DATABASE_URL set, else MemoryStore with dummy data)
+	// 2. Initialize Store (Supabase Postgres+pgvector if SUPABASE_DATABASE_URL set, else MemoryStore)
 	var st store.Store
+	var embedder rag.Embedder = ai
 	if cfg.SupabaseDatabaseURL != "" {
 		pg, err := store.NewPostgresStore(ctx, cfg.SupabaseDatabaseURL)
 		if err != nil {
@@ -53,8 +54,9 @@ func main() {
 	} else {
 		mem := store.NewMemoryStore()
 		st = mem
-		// Auto-ingest official Markdown scheme corpus into memory vector index on startup.
-		schemesCount, chunksCount, err := rag.IngestSchemesDir(ctx, cfg.SchemesDir, ai, mem)
+		// Use fast local hybrid embedder for the 2,066-scheme in-memory index so startup stays < 2s.
+		embedder = gemini.NewDemoFallbackClient(cfg.GeminiEmbeddingDim)
+		schemesCount, chunksCount, err := rag.IngestFullKnowledgeBase(ctx, cfg.SchemesDir, "", embedder, mem, 0)
 		if err != nil {
 			log.Fatalf("failed to ingest scheme guidelines from %s: %v", cfg.SchemesDir, err)
 		}
@@ -71,7 +73,7 @@ func main() {
 	}
 
 	// 4. Wire RAG Retriever & Voice-to-Form Agent Orchestrator
-	retriever := rag.NewRetriever(ai, st)
+	retriever := rag.NewRetriever(embedder, st)
 	orchestrator := agent.NewOrchestrator(st, ai, retriever)
 
 	router := handler.NewRouter(handler.Dependencies{

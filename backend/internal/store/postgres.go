@@ -157,7 +157,7 @@ func (p *PostgresStore) GetSchemeBySlug(ctx context.Context, slug string) (*mode
 	return &sc, nil
 }
 
-func (p *PostgresStore) SearchSchemeChunks(ctx context.Context, queryVec []float32, stateCode, schemeSlug string, limit int) ([]models.SchemeChunk, error) {
+func (p *PostgresStore) SearchSchemeChunks(ctx context.Context, queryText string, queryVec []float32, stateCode, schemeSlug string, limit int) ([]models.SchemeChunk, error) {
 	if limit <= 0 {
 		limit = 8
 	}
@@ -165,15 +165,16 @@ func (p *PostgresStore) SearchSchemeChunks(ctx context.Context, queryVec []float
 	rows, err := p.pool.Query(ctx, `
 		SELECT sc.id, sc.scheme_id, s.slug, s.name_en, s.name_hi,
 		       sc.chunk_index, sc.section_title, sc.content, sc.metadata,
-		       1 - (sc.embedding <=> $1) AS similarity
+		       (0.75 * (1 - (sc.embedding <=> $1))) +
+		       (0.25 * LEAST(1.0, ts_rank_cd(to_tsvector('english', sc.content), plainto_tsquery('english', $5)))) AS similarity
 		FROM scheme_chunks sc
 		JOIN schemes s ON s.id = sc.scheme_id
 		WHERE s.is_active = TRUE
 		  AND ($2 = '' OR $2 = 'ALL' OR s.state_code IN ('ALL', $2))
 		  AND ($3 = '' OR s.slug = $3)
-		ORDER BY sc.embedding <=> $1
+		ORDER BY similarity DESC
 		LIMIT $4
-	`, pgvector.NewVector(queryVec), st, schemeSlug, limit)
+	`, pgvector.NewVector(queryVec), st, schemeSlug, limit, queryText)
 	if err != nil {
 		return nil, fmt.Errorf("search scheme chunks: %w", err)
 	}

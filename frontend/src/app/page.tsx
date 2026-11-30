@@ -83,6 +83,7 @@ export default function JanSahayakWorkbench() {
   const [activeApp, setActiveApp] = useState<Application | null>(null);
   const [editedFields, setEditedFields] = useState<Record<string, string>>({});
   const [selectedSchemeSlug, setSelectedSchemeSlug] = useState<string>("pm-kisan");
+  const [schemeFilter, setSchemeFilter] = useState<string>("");
   const [ackMediumRisk, setAckMediumRisk] = useState<boolean>(false);
 
   // CSC Dashboard & Batch upload state
@@ -655,6 +656,24 @@ export default function JanSahayakWorkbench() {
               )}
               <button
                 className="chip"
+                onClick={() => handleSendVoiceTurn("Who is excluded from PM-KISAN?")}
+              >
+                RAG Q&amp;A: &ldquo;Who is excluded from PM-KISAN?&rdquo;
+              </button>
+              <button
+                className="chip"
+                onClick={() => handleSendVoiceTurn("Tell me about post matric scholarship for SC students")}
+              >
+                MyScheme (2,066+): &ldquo;SC Scholarship&rdquo;
+              </button>
+              <button
+                className="chip"
+                onClick={() => handleSendVoiceTurn("What is the weather in Bhopal today?")}
+              >
+                Test Out-of-Bounds Query
+              </button>
+              <button
+                className="chip"
                 onClick={() => handleSendVoiceTurn("Ayushman Bharat ke liye apply kar do")}
               >
                 Test Missing Doc: &ldquo;Ayushman Bharat apply&rdquo;
@@ -681,14 +700,14 @@ export default function JanSahayakWorkbench() {
               )}
               {chatHistory.map((m, idx) => (
                 <div key={idx} className={`msg ${m.role === "user" ? "msg-user" : "msg-bot"}`}>
-                  <div>
+                  <div style={{ whiteSpace: "pre-line" }}>
                     <strong>
                       {m.role === "user" ? "Citizen" : `JanSahayak${m.langLabel ? ` (${m.langLabel})` : ""}`}:
                     </strong>{" "}
                     {m.primary}
                   </div>
                   {m.en && m.en !== m.primary && (
-                    <div style={{ fontSize: "0.82rem", color: "var(--muted)", marginTop: 4 }}>
+                    <div style={{ fontSize: "0.82rem", color: "var(--muted)", marginTop: 4, whiteSpace: "pre-line" }}>
                       {m.en}
                     </div>
                   )}
@@ -738,11 +757,23 @@ export default function JanSahayakWorkbench() {
           </div>
 
           <div className="card">
-            <h2>RAG Eligibility, Missing Docs & Autofill</h2>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <h2 style={{ margin: 0 }}>RAG Eligibility, Missing Docs & Autofill</h2>
+              {lastVoiceResp?.intent && (
+                <span className={lastVoiceResp.intent === "OUT_OF_SCOPE" ? "pill pill-med" : "pill pill-ok"}>
+                  Intent: {lastVoiceResp.intent}
+                </span>
+              )}
+            </div>
             {!lastVoiceResp && (
               <p style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
-                Send a voice turn to inspect matched schemes, satisfied vault documents, missing-document upload prompts, and citations.
+                Send a voice turn to inspect matched schemes across 2,066+ MyScheme records, satisfied vault documents, missing-document upload prompts, and citations.
               </p>
+            )}
+            {lastVoiceResp?.intent === "OUT_OF_SCOPE" && (
+              <div className="alert alert-med" style={{ marginTop: 10 }}>
+                <strong>Out-of-Bounds Guard Triggered:</strong> No welfare scheme matched your query, so JanSahayak cleared any previous scheme context rather than repeating a stale answer.
+              </div>
             )}
 
             {/* Direct In-Chat Missing Document Upload Cards */}
@@ -1056,18 +1087,38 @@ export default function JanSahayakWorkbench() {
       {tab === "form" && (
         <div className="grid-2">
           <div className="card">
-            <h2>One-Click Vault Autofill</h2>
+            <h2>One-Click Vault Autofill ({schemes.length} Schemes)</h2>
+            <div style={{ marginBottom: 8 }}>
+              <label>Filter Any of {schemes.length} MyScheme Programs</label>
+              <input
+                type="text"
+                placeholder="Search e.g. kisan, scholarship, matsya, mudra, widow..."
+                value={schemeFilter}
+                onChange={(e) => setSchemeFilter(e.target.value)}
+              />
+            </div>
             <div style={{ marginBottom: 10 }}>
               <label>Target Welfare Scheme</label>
               <select
                 value={selectedSchemeSlug}
                 onChange={(e) => setSelectedSchemeSlug(e.target.value)}
               >
-                {schemes.map((s) => (
-                  <option key={s.slug} value={s.slug}>
-                    {s.name_en} ({s.name_hi})
-                  </option>
-                ))}
+                {schemes
+                  .filter((s) => {
+                    const q = schemeFilter.trim().toLowerCase();
+                    if (!q) return true;
+                    return (
+                      s.slug.toLowerCase().includes(q) ||
+                      s.name_en.toLowerCase().includes(q) ||
+                      (s.category || "").toLowerCase().includes(q)
+                    );
+                  })
+                  .slice(0, 120)
+                  .map((s) => (
+                    <option key={s.slug} value={s.slug}>
+                      {s.name_en} ({s.state_code})
+                    </option>
+                  ))}
               </select>
             </div>
             <button className="btn btn-primary" onClick={handleAutofill} disabled={busy || !selectedCitizenId}>

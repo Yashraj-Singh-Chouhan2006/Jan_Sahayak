@@ -25,7 +25,7 @@ type Store interface {
 	UpsertSchemeAndChunks(ctx context.Context, scheme *models.Scheme, chunks []models.SchemeChunk) error
 	ListSchemes(ctx context.Context, stateCode, category, query string) ([]models.Scheme, error)
 	GetSchemeBySlug(ctx context.Context, slug string) (*models.Scheme, error)
-	SearchSchemeChunks(ctx context.Context, queryVec []float32, stateCode, schemeSlug string, limit int) ([]models.SchemeChunk, error)
+	SearchSchemeChunks(ctx context.Context, queryText string, queryVec []float32, stateCode, schemeSlug string, limit int) ([]models.SchemeChunk, error)
 
 	// Citizens & Document Vault
 	CreateCitizen(ctx context.Context, citizen *models.Citizen) error

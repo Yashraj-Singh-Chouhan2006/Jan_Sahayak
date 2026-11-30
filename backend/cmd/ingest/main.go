@@ -12,7 +12,7 @@ import (
 )
 
 func main() {
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 
 	cfg := config.Load()
@@ -32,12 +32,12 @@ func main() {
 		}
 		ai = live
 	} else {
-		log.Println("GEMINI_API_KEY not set; using deterministic demo embedder")
+		log.Println("GEMINI_API_KEY not set; using deterministic hybrid embedder")
 		ai = gemini.NewDemoFallbackClient(cfg.GeminiEmbeddingDim)
 	}
 
 	if cfg.SupabaseDatabaseURL == "" {
-		log.Fatalf("SUPABASE_DATABASE_URL is required for standalone cmd/ingest (in-memory demo mode auto-ingests on server startup)")
+		log.Fatalf("SUPABASE_DATABASE_URL is required for standalone cmd/ingest (in-memory mode auto-ingests on server startup)")
 	}
 
 	st, err := store.NewPostgresStore(ctx, cfg.SupabaseDatabaseURL)
@@ -46,7 +46,7 @@ func main() {
 	}
 	defer st.Close()
 
-	schemesCount, chunksCount, err := rag.IngestSchemesDir(ctx, cfg.SchemesDir, ai, st)
+	schemesCount, chunksCount, err := rag.IngestFullKnowledgeBase(ctx, cfg.SchemesDir, "", ai, st, 0)
 	if err != nil {
 		log.Fatalf("ingestion failed: %v", err)
 	}

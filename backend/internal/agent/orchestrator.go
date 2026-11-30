@@ -31,7 +31,7 @@ func NewOrchestrator(st store.Store, ai gemini.AIClient, retriever *rag.Retrieve
 }
 
 // HandleVoiceTurn processes a citizen or operator voice command against their pre-uploaded
-// Document Vault and official scheme RAG chunks.
+// Document Vault and the official MyScheme RAG corpus.
 func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserClaims, req models.VoiceTurnRequest) (*models.VoiceTurnResponse, error) {
 	if strings.TrimSpace(req.CitizenID) == "" {
 		return nil, fmt.Errorf("citizen_id is required")
@@ -81,9 +81,18 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		return nil, fmt.Errorf("list turns: %w", err)
 	}
 
-	targetHint := rag.DetectExplicitSchemeSlug(req.Transcript)
-	if targetHint == "" {
+	// Only lock RAG retrieval to the previous ActiveSchemeSlug when the user's message
+	// is genuinely continuing that active workflow (e.g. "No", "Yes", "submit", "I uploaded...").
+	// Any new question searches freely across all 2,066+ MyScheme records!
+	explicitSlug := rag.DetectExplicitSchemeSlug(req.Transcript)
+	continuing := isLikelyContinuation(req.Transcript)
+	targetHint := explicitSlug
+	activeSchemeForPrompt := ""
+	if targetHint == "" && continuing && conv.ActiveSchemeSlug != "" {
 		targetHint = conv.ActiveSchemeSlug
+		activeSchemeForPrompt = conv.ActiveSchemeSlug
+	} else if explicitSlug != "" {
+		activeSchemeForPrompt = explicitSlug
 	}
 
 	chunks, err := o.retriever.RetrieveContext(ctx, &citizenSummary.Citizen, req.Transcript, targetHint, 8)
@@ -91,15 +100,13 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		return nil, fmt.Errorf("rag retrieval: %w", err)
 	}
 
-	allSchemes, err := o.store.ListSchemes(ctx, "", "", "")
-	if err != nil {
-		return nil, fmt.Errorf("list candidate schemes: %w", err)
-	}
+	candidateSchemes := o.collectCandidateSchemes(ctx, chunks, activeSchemeForPrompt)
 
 	promptIn := gemini.AgentPromptInput{
 		Transcript:       req.Transcript,
 		Language:         req.Language,
-		ActiveSchemeSlug: conv.ActiveSchemeSlug,
+		ActiveSchemeSlug: activeSchemeForPrompt,
+		IsContinuation:   continuing,
 		Vault: gemini.VaultSnapshot{
 			CitizenID:          citizenSummary.ID,
 			FullName:           citizenSummary.FullName,
@@ -112,7 +119,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		CollectedAnswers: conv.CollectedAnswers,
 		ExplicitAnswers:  req.Answers,
 		RetrievedChunks:  chunks,
-		CandidateSchemes: allSchemes,
+		CandidateSchemes: candidateSchemes,
 		History:          history,
 	}
 
@@ -121,24 +128,18 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		return nil, fmt.Errorf("agent turn: %w", err)
 	}
 
-	// Merge extracted answers & active scheme into conversation state.
 	for k, v := range decision.ExtractedAnswers {
 		conv.CollectedAnswers[k] = v
 	}
-	if decision.TargetSchemeSlug != "" {
+	if decision.Intent == "OUT_OF_SCOPE" {
+		// Clear sticky active scheme when user asks an unrelated out-of-bounds question.
+		conv.ActiveSchemeSlug = ""
+	} else if decision.TargetSchemeSlug != "" {
 		conv.ActiveSchemeSlug = decision.TargetSchemeSlug
 	}
 
-	// Re-evaluate follow-up questions / autofill readiness after answer extraction.
-	if conv.ActiveSchemeSlug != "" && (decision.Intent == "APPLY_SCHEME" || decision.Intent == "FOLLOWUP_ANSWER" || decision.ShouldAutofill) {
-		// In live LLM mode, ensure should_autofill triggers if no follow-up questions remain.
-		if len(decision.FollowUpQuestions) == 0 {
-			decision.ShouldAutofill = true
-		}
-	}
-
 	var draft *models.Application
-	if (decision.ShouldAutofill || decision.ShouldSubmit) && conv.ActiveSchemeSlug != "" {
+	if decision.Intent != "OUT_OF_SCOPE" && (decision.ShouldAutofill || decision.ShouldSubmit) && conv.ActiveSchemeSlug != "" {
 		scheme, err := o.store.GetSchemeBySlug(ctx, conv.ActiveSchemeSlug)
 		if err == nil {
 			existingApps, _ := o.store.ListApplications(ctx, claims, citizenSummary.ID, "")
@@ -166,7 +167,8 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 				conv.Status = "completed"
 				decision.ReplyHi = fmt.Sprintf("बधाई हो %s जी! आपका %s आवेदन सफलतापूर्वक सबमिट हो गया है। ट्रैकिंग नंबर: %s", citizenSummary.FullName, scheme.NameHi, draft.TrackingRef)
 				decision.ReplyEn = fmt.Sprintf("Submitted! Your %s application was submitted cleanly. Tracking Reference: %s", scheme.NameEn, draft.TrackingRef)
-				decision.SpeechText = decision.ReplyHi
+				decision.ReplyLocalized = i18n.LocalizeGeneralReply(langSpec.Code, decision.ReplyHi, decision.ReplyEn)
+				decision.SpeechText = decision.ReplyLocalized
 			}
 		}
 	}
@@ -189,7 +191,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	_ = o.store.AppendTurn(ctx, &models.ConversationTurn{
 		ConversationID:    conv.ID,
 		Role:              "assistant",
-		Transcript:        decision.ReplyHi,
+		Transcript:        decision.ReplyLocalized,
 		Language:          req.Language,
 		RetrievedChunkIDs: chunkIDs,
 		StructuredOutput: map[string]any{
@@ -200,8 +202,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		},
 	})
 
-	// Build actionable MissingDocumentPrompts whenever required docs for a matched scheme are absent from Vault.
-	missingPrompts := buildMissingDocumentPrompts(langSpec.Code, decision.MatchedSchemes, allSchemes)
+	missingPrompts := buildMissingDocumentPrompts(langSpec.Code, decision.MatchedSchemes, candidateSchemes)
 	replyLoc := strings.TrimSpace(decision.ReplyLocalized)
 	if replyLoc == "" {
 		if langSpec.Code == "en-IN" {
@@ -225,6 +226,51 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		MissingDocumentPrompts: missingPrompts,
 		ApplicationDraft:       draft,
 	}, nil
+}
+
+func (o *Orchestrator) collectCandidateSchemes(ctx context.Context, chunks []models.SchemeChunk, prioritySlug string) []models.Scheme {
+	seen := make(map[string]bool)
+	var out []models.Scheme
+
+	addSlug := func(slug string) {
+		if slug == "" || seen[slug] {
+			return
+		}
+		if sc, err := o.store.GetSchemeBySlug(ctx, slug); err == nil {
+			seen[slug] = true
+			out = append(out, *sc)
+		}
+	}
+
+	addSlug(prioritySlug)
+	for _, ch := range chunks {
+		addSlug(ch.SchemeSlug)
+		if len(out) >= 6 {
+			break
+		}
+	}
+	return out
+}
+
+func isLikelyContinuation(transcript string) bool {
+	low := strings.ToLower(strings.TrimSpace(transcript))
+	words := strings.Fields(low)
+
+	// Explicit confirmation / upload / short answer phrases.
+	continuationMarkers := []string{
+		"haan", "han", "yes", "nahi", "nahin", "no", "हाँ", "हां", "नहीं", "ना",
+		"married", "widow", "widowed", "divorced", "विवाहित", "विधवा",
+		"submit", "सबमिट", "confirm", "jama", "uploaded", "upload kar diya", "apply now",
+		"tailor", "silai", "shop", "dukan", "kutcha", "कच्चा",
+	}
+	if len(words) <= 9 {
+		for _, m := range continuationMarkers {
+			if strings.Contains(low, m) || strings.Contains(transcript, m) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func buildMissingDocumentPrompts(langCode string, matched []models.MatchedSchemeResult, schemes []models.Scheme) []models.MissingDocumentPrompt {

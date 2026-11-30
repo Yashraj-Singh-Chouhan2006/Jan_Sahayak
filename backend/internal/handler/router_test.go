@@ -48,7 +48,6 @@ func TestJWTEnforcementWhenConfigured(t *testing.T) {
 	secret := "test-supabase-jwt-secret-32chars"
 	r := setupTestRouter(t, secret, false)
 
-	// Missing token must fail with 401
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/citizens", nil)
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
@@ -56,7 +55,6 @@ func TestJWTEnforcementWhenConfigured(t *testing.T) {
 		t.Fatalf("expected 401 without token, got %d", rec.Code)
 	}
 
-	// Valid HS256 JWT with sub & csc_operator role must succeed
 	tok := jwt.NewWithClaims(jwt.SigningMethodHS256, jwt.MapClaims{
 		"sub":   "00000000-0000-0000-0000-000000000001",
 		"email": "vikram@csc.in",
@@ -82,7 +80,6 @@ func TestJWTEnforcementWhenConfigured(t *testing.T) {
 func TestVoiceToFormZeroReuploadAndPDFExport(t *testing.T) {
 	r := setupTestRouter(t, "", true)
 
-	// 1. Healthz check
 	hReq := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	hRec := httptest.NewRecorder()
 	r.ServeHTTP(hRec, hReq)
@@ -90,9 +87,6 @@ func TestVoiceToFormZeroReuploadAndPDFExport(t *testing.T) {
 		t.Fatalf("healthz expected 200, got %d", hRec.Code)
 	}
 
-	// 2. Ramesh issues voice command: "PM-KISAN ke liye apply kar do"
-	// Because his Document Vault already contains Aadhaar, Bank Passbook, and Land Record,
-	// JanSahayak only asks 1 non-doc exclusion question and does NOT ask for documents again.
 	turn1Body, _ := json.Marshal(models.VoiceTurnRequest{
 		CitizenID:  store.DemoRameshCitizenID,
 		Transcript: "PM-KISAN ke liye apply kar do",
@@ -117,7 +111,6 @@ func TestVoiceToFormZeroReuploadAndPDFExport(t *testing.T) {
 		t.Fatalf("expected exactly 1 follow-up question, got %d", len(t1Resp.FollowUpQuestions))
 	}
 
-	// 3. Ramesh answers "Nahi, koi sarkari naukri ya tax payer nahi hai" -> triggers autonomous autofill!
 	turn2Body, _ := json.Marshal(models.VoiceTurnRequest{
 		CitizenID:      store.DemoRameshCitizenID,
 		ConversationID: t1Resp.ConversationID,
@@ -147,7 +140,6 @@ func TestVoiceToFormZeroReuploadAndPDFExport(t *testing.T) {
 		t.Fatalf("expected auto-filled khasra_number 142/2 from vault, got %v", t2Resp.ApplicationDraft.FormData["khasra_number"])
 	}
 
-	// 4. Submit application and verify PDF download
 	appID := t2Resp.ApplicationDraft.ID
 	subReq := httptest.NewRequest(http.MethodPost, "/api/v1/applications/"+appID+"/submit", bytes.NewBufferString(`{}`))
 	subReq.Header.Set("X-Demo-Role", "citizen")
@@ -169,10 +161,71 @@ func TestVoiceToFormZeroReuploadAndPDFExport(t *testing.T) {
 	}
 }
 
+func TestOutOfBoundsDoesNotRepeatPreviousSchemeAndThoughtfulQA(t *testing.T) {
+	r := setupTestRouter(t, "", true)
+
+	// Turn 1: Start a conversation about PM-KISAN
+	b1, _ := json.Marshal(models.VoiceTurnRequest{
+		CitizenID:  store.DemoRameshCitizenID,
+		Transcript: "PM-KISAN ke liye apply kar do",
+		Language:   "en-IN",
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/voice/turn", bytes.NewReader(b1))
+	req1.Header.Set("X-Demo-Role", "citizen")
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+	var r1 models.VoiceTurnResponse
+	_ = json.Unmarshal(rec1.Body.Bytes(), &r1)
+
+	// Turn 2: Ask something completely out-of-bounds in the SAME conversation!
+	// Must return OUT_OF_SCOPE and NOT repeat PM-KISAN!
+	b2, _ := json.Marshal(models.VoiceTurnRequest{
+		CitizenID:      store.DemoRameshCitizenID,
+		ConversationID: r1.ConversationID,
+		Transcript:     "What is the weather in Bhopal and who won the cricket match?",
+		Language:       "en-IN",
+	})
+	req2 := httptest.NewRequest(http.MethodPost, "/api/v1/voice/turn", bytes.NewReader(b2))
+	req2.Header.Set("X-Demo-Role", "citizen")
+	rec2 := httptest.NewRecorder()
+	r.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("out of bounds turn expected 200, got %d", rec2.Code)
+	}
+	var r2 models.VoiceTurnResponse
+	_ = json.Unmarshal(rec2.Body.Bytes(), &r2)
+	if r2.Intent != "OUT_OF_SCOPE" {
+		t.Fatalf("expected intent OUT_OF_SCOPE, got %q (reply=%q)", r2.Intent, r2.ReplyLocalized)
+	}
+	if len(r2.MatchedSchemes) != 0 || r2.ApplicationDraft != nil {
+		t.Fatalf("out-of-bounds response must not attach previous scheme or draft: %+v", r2)
+	}
+
+	// Turn 3: Specific RAG analytical question ("Who is excluded from PM-KISAN?")
+	b3, _ := json.Marshal(models.VoiceTurnRequest{
+		CitizenID:      store.DemoRameshCitizenID,
+		ConversationID: r1.ConversationID,
+		Transcript:     "Who is excluded from PM-KISAN?",
+		Language:       "en-IN",
+	})
+	req3 := httptest.NewRequest(http.MethodPost, "/api/v1/voice/turn", bytes.NewReader(b3))
+	req3.Header.Set("X-Demo-Role", "citizen")
+	rec3 := httptest.NewRecorder()
+	r.ServeHTTP(rec3, req3)
+	var r3 models.VoiceTurnResponse
+	_ = json.Unmarshal(rec3.Body.Bytes(), &r3)
+	if r3.Intent != "QA_RAG" {
+		t.Fatalf("expected intent QA_RAG, got %q", r3.Intent)
+	}
+	lowReply := strings.ToLower(r3.ReplyLocalized)
+	if !strings.Contains(lowReply, "institutional") && !strings.Contains(lowReply, "income tax") && !strings.Contains(lowReply, "pension") {
+		t.Fatalf("expected thoughtful chunk-grounded exclusion details, got: %q", r3.ReplyLocalized)
+	}
+}
+
 func TestCSCDashboardAndConcurrentBatchUpload(t *testing.T) {
 	r := setupTestRouter(t, "", true)
 
-	// 1. CSC Dashboard returns KPIs and flags Sunita & Mohan risks
 	dashReq := httptest.NewRequest(http.MethodGet, "/api/v1/csc/dashboard", nil)
 	dashReq.Header.Set("X-Demo-Role", "csc_operator")
 	dashRec := httptest.NewRecorder()
@@ -189,7 +242,6 @@ func TestCSCDashboardAndConcurrentBatchUpload(t *testing.T) {
 		t.Fatalf("expected >= 3 citizens and >= 2 risk alerts caught, got %+v", dash.KPIs)
 	}
 
-	// 2. Concurrent Batch Upload for Ramesh
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	_ = mw.WriteField("citizen_id", store.DemoRameshCitizenID)
@@ -217,7 +269,6 @@ func TestCSCDashboardAndConcurrentBatchUpload(t *testing.T) {
 func TestMultilingualMissingDocPromptAndLineup(t *testing.T) {
 	r := setupTestRouter(t, "", true)
 
-	// 1. Check supported languages & citizen document lineup
 	langReq := httptest.NewRequest(http.MethodGet, "/api/v1/languages", nil)
 	langRec := httptest.NewRecorder()
 	r.ServeHTTP(langRec, langReq)
@@ -233,7 +284,6 @@ func TestMultilingualMissingDocPromptAndLineup(t *testing.T) {
 		t.Fatalf("expected citizen lineup including samagra_id, got %d: %s", lineRec.Code, lineRec.Body.String())
 	}
 
-	// 2. Ramesh asks in Marathi (mr-IN) to apply for Ayushman Bharat (which requires ration_card, missing from his vault!)
 	body1, _ := json.Marshal(models.VoiceTurnRequest{
 		CitizenID:  store.DemoRameshCitizenID,
 		Transcript: "मला आयुष्मान भारत योजनेसाठी अर्ज करायचा आहे",
@@ -259,7 +309,6 @@ func TestMultilingualMissingDocPromptAndLineup(t *testing.T) {
 		t.Fatalf("expected missing_document_prompts for ration_card, got %+v", resp1.MissingDocumentPrompts)
 	}
 
-	// 3. Upload Ration Card using real text OCR extraction, then re-check conversation!
 	var upBody bytes.Buffer
 	mw := multipart.NewWriter(&upBody)
 	_ = mw.WriteField("doc_type_hint", "ration_card")
