@@ -14,6 +14,7 @@ import (
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/i18n"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/ocr"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/rag"
 	"google.golang.org/genai"
 )
 
@@ -307,7 +308,7 @@ func (d *DemoFallbackClient) ProviderName() string {
 
 func (d *DemoFallbackClient) EmbedText(_ context.Context, text string) ([]float32, error) {
 	vec := make([]float32, d.embeddingDim)
-	expanded := expandBilingualConcepts(text)
+	expanded := rag.ExpandMultilingualSearchTerms(text)
 	tokens := tokenize(expanded)
 
 	for _, tok := range tokens {
@@ -597,7 +598,8 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	if len(followUps) > 0 {
 		verdict = "NEEDS_INFO"
 	}
-	if reasons := checkDeterministicExclusion(scheme, mergedFacts); reasons != "" {
+	exclusionReasonEn, exclusionReasonHi := checkDeterministicExclusion(scheme, mergedFacts)
+	if exclusionReasonEn != "" {
 		verdict = "INELIGIBLE"
 	}
 
@@ -624,7 +626,7 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	}
 
 	extractedContext := synthesizeChunkFacts(input.Transcript, input.RetrievedChunks, targetSlug, 2)
-	replyHi, replyEn, replyLoc := buildSchemeReply(langSpec.Code, input.Vault.FullName, schemeNameHi, schemeNameEn, benefitHi, benefitEn, extractedContext, satisfied, missing, followUps, verdict)
+	replyHi, replyEn, replyLoc := buildSchemeReply(langSpec.Code, input.Vault.FullName, schemeNameHi, schemeNameEn, benefitHi, benefitEn, extractedContext, exclusionReasonEn, exclusionReasonHi, satisfied, missing, followUps, verdict)
 
 	intent := "CHECK_ELIGIBILITY"
 	shouldAutofill := false
@@ -651,31 +653,37 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 }
 
 func isOutOfBoundsQuery(transcript string, chunks []models.SchemeChunk) bool {
+	expanded := strings.ToLower(rag.ExpandMultilingualSearchTerms(transcript))
 	low := strings.ToLower(strings.TrimSpace(transcript))
+
 	nonWelfareSignals := []string{
-		"weather", "temperature", "rain", "cricket", "football", "ipl", "score",
+		"weather", "temperature", "rain", "mausam", "मौसम", "cricket", "football", "ipl", "score",
 		"movie", "song", "joke", "poem", "story", "python", "javascript", "java code",
 		"capital of", "prime minister of", "president of", "who won", "stock price",
 		"bitcoin", "crypto", "recipe", "cook", "biryani", "math", "solve ", "translate ",
+		"virat kohli", "how are you", "kaise ho", "कैसे हो",
 	}
 	welfareSignals := []string{
-		"scheme", "yojana", "योजना", "pension", "पेंशन", "scholarship", "छात्रवृत्ति",
-		"kisan", "किसान", "ayushman", "आयुष्मान", "ladli", "लाड़ली", "mudra", "मुद्रा",
-		"awas", "आवास", "subsidy", "loan", "लोन", "benefit", "eligible", "eligibility",
-		"document", "aadhaar", "ration", "samagra", "caste", "income", "apply", "अप्लाई",
-		"farmer", "woman", "widow", "disability", "divyang", "fish", "solar", "msme",
+		"scheme", "yojana", "योजना", "pension", "पेंशन", "scholarship", "छात्रवृत्ति", "स्कॉलरशिप",
+		"obc", "ओबीसी", "sc", "st", "ews", "kisan", "किसान", "ayushman", "आयुष्मान",
+		"ladli", "लाड़ली", "mudra", "मुद्रा", "awas", "आवास", "subsidy", "loan", "लोन", "ऋण",
+		"benefit", "eligible", "eligibility", "exclusion", "excluded", "document", "aadhaar",
+		"ration", "samagra", "caste", "income", "apply", "अप्लाई", "आवेदन",
+		"farmer", "woman", "widow", "disability", "divyang", "fish", "matsya", "solar", "msme",
+		"student", "education", "vishwakarma", "sukanya", "ujjwala", "dairy", "insurance", "bima",
+		"skill", "training", "entrepreneur", "artisan", "housing", "health", "hospital",
 	}
 
 	hasWelfare := false
 	for _, w := range welfareSignals {
-		if strings.Contains(low, w) || strings.Contains(transcript, w) {
+		if strings.Contains(expanded, w) || strings.Contains(low, w) {
 			hasWelfare = true
 			break
 		}
 	}
 	if !hasWelfare {
 		for _, nw := range nonWelfareSignals {
-			if strings.Contains(low, nw) {
+			if strings.Contains(low, nw) || strings.Contains(transcript, nw) {
 				return true
 			}
 		}
@@ -684,7 +692,25 @@ func isOutOfBoundsQuery(transcript string, chunks []models.SchemeChunk) bool {
 	if len(chunks) == 0 {
 		return true
 	}
-	return chunks[0].Similarity < 0.28 && !hasWelfare
+
+	if !hasWelfare {
+		if chunks[0].Similarity < 0.50 {
+			return true
+		}
+		qToks := tokenize(expanded)
+		titleLow := strings.ToLower(chunks[0].SchemeNameEn + " " + chunks[0].SchemeSlug)
+		titleMatch := false
+		for _, qt := range qToks {
+			if len(qt) >= 4 && strings.Contains(titleLow, qt) {
+				titleMatch = true
+				break
+			}
+		}
+		if !titleMatch {
+			return true
+		}
+	}
+	return false
 }
 
 func buildOutOfScopeOutput(langCode, transcript string) *AgentLLMOutput {
@@ -796,7 +822,7 @@ func buildDiscoveryOutput(langCode string, input AgentPromptInput, extracted map
 		if sc.StateCode != "ALL" && input.Vault.StateCode != "" && input.Vault.StateCode != "ALL" && sc.StateCode != input.Vault.StateCode {
 			continue
 		}
-		if reason := checkDeterministicExclusion(&sc, input.Vault.ProfileData); reason != "" {
+		if reason, _ := checkDeterministicExclusion(&sc, input.Vault.ProfileData); reason != "" {
 			continue
 		}
 		var sat, miss []string
@@ -846,7 +872,7 @@ func buildDiscoveryOutput(langCode string, input AgentPromptInput, extracted map
 	}
 }
 
-func buildSchemeReply(langCode, citizenName, nameHi, nameEn, benefitHi, benefitEn, chunkFacts string, satisfied, missing []string, followUps []models.FollowUpQuestion, verdict string) (string, string, string) {
+func buildSchemeReply(langCode, citizenName, nameHi, nameEn, benefitHi, benefitEn, chunkFacts, exclEn, exclHi string, satisfied, missing []string, followUps []models.FollowUpQuestion, verdict string) (string, string, string) {
 	satText := "कोई नहीं"
 	satTextEn := "none"
 	if len(satisfied) > 0 {
@@ -855,8 +881,8 @@ func buildSchemeReply(langCode, citizenName, nameHi, nameEn, benefitHi, benefitE
 	}
 
 	if verdict == "INELIGIBLE" {
-		hi := fmt.Sprintf("%s जी, %s के आधिकारिक नियमों के अनुसार आपकी वर्तमान प्रोफ़ाइल पात्रता मानदंड से बाहर है। (%s)", citizenName, nameHi, chunkFacts)
-		en := fmt.Sprintf("%s, based on official %s eligibility rules, your current profile does not meet the criteria. (%s)", citizenName, nameEn, chunkFacts)
+		hi := fmt.Sprintf("%s जी, %s के नियमों के अनुसार आपकी वर्तमान प्रोफ़ाइल इस योजना के मानदंड पूरे नहीं करती। कारण: %s", citizenName, nameHi, exclHi)
+		en := fmt.Sprintf("%s, based on official %s eligibility rules, your current profile does not qualify. Reason: %s", citizenName, nameEn, exclEn)
 		return hi, en, i18n.LocalizeGeneralReply(langCode, hi, en)
 	}
 
@@ -898,7 +924,7 @@ func buildSchemeReply(langCode, citizenName, nameHi, nameEn, benefitHi, benefitE
 // synthesizeChunkFacts ranks and extracts the most relevant sentences directly from retrieved RAG chunks.
 func synthesizeChunkFacts(query string, chunks []models.SchemeChunk, targetSlug string, maxSentences int) string {
 	lowQ := strings.ToLower(query)
-	qTokens := tokenize(expandBilingualConcepts(query))
+	qTokens := tokenize(rag.ExpandMultilingualSearchTerms(query))
 
 	desiredSection := ""
 	switch {
@@ -937,7 +963,7 @@ func synthesizeChunkFacts(query string, chunks []models.SchemeChunk, targetSlug 
 
 		rawParts := regexp.MustCompile(`[\n•]|(?:\.\s+)`).Split(body, -1)
 		for _, s := range rawParts {
-			trimmed := strings.TrimSpace(strings.TrimPrefix(s, "- "))
+			trimmed := strings.TrimSpace(strings.TrimPrefix(strings.ReplaceAll(s, "**", ""), "- "))
 			if len(trimmed) < 25 || len(trimmed) > 340 {
 				continue
 			}
@@ -1117,21 +1143,23 @@ func parseAnswersFromUtterance(slug, transcript string, existing, out map[string
 	}
 }
 
-func checkDeterministicExclusion(scheme *models.Scheme, facts map[string]any) string {
+func checkDeterministicExclusion(scheme *models.Scheme, facts map[string]any) (string, string) {
 	if scheme == nil {
-		return ""
+		return "", ""
 	}
 	if reqGender, ok := scheme.EligibilityRules["required_gender"].(string); ok && reqGender != "" {
 		if g, ok := facts["gender"].(string); ok && g != "" && !strings.EqualFold(g, reqGender) {
-			return "gender_mismatch"
+			return fmt.Sprintf("This scheme is exclusively for '%s' applicants (profile gender: '%s').", reqGender, g),
+				fmt.Sprintf("यह योजना केवल '%s' आवेदकों के लिए है (प्रोफ़ाइल लिंग: '%s')।", reqGender, g)
 		}
 	}
 	if maxIncome, ok := toFloat(scheme.EligibilityRules["max_annual_income_inr"]); ok && maxIncome > 0 {
 		if inc, ok := toFloat(facts["annual_income_inr"]); ok && inc > maxIncome {
-			return "income_exceeds_limit"
+			return fmt.Sprintf("Annual income ₹%.0f exceeds maximum limit ₹%.0f.", inc, maxIncome),
+				fmt.Sprintf("वार्षिक आय ₹%.0f अधिकतम सीमा ₹%.0f से अधिक है।", inc, maxIncome)
 		}
 	}
-	return ""
+	return "", ""
 }
 
 func collectCitations(chunks []models.SchemeChunk, slug string, max int) []models.Citation {
@@ -1183,62 +1211,6 @@ func makeSet(items []string) map[string]bool {
 		s[it] = true
 	}
 	return s
-}
-
-func expandBilingualConcepts(text string) string {
-	low := strings.ToLower(text)
-	var b strings.Builder
-	b.WriteString(low)
-	synonyms := map[string]string{
-		"किसान":     " kisan farmer agriculture land pm-kisan ",
-		"কিষাণ":     " kisan farmer agriculture land pm-kisan ",
-		"கிசான்":     " kisan farmer agriculture land pm-kisan ",
-		"కిసాన్":     " kisan farmer agriculture land pm-kisan ",
-		"કિસાન":     " kisan farmer agriculture land pm-kisan ",
-		"ಕಿಸಾನ್":     " kisan farmer agriculture land pm-kisan ",
-		"ਕਿਸਾਨ":     " kisan farmer agriculture land pm-kisan ",
-		"കിസാൻ":     " kisan farmer agriculture land pm-kisan ",
-		"କିସାନ":     " kisan farmer agriculture land pm-kisan ",
-		"kisan":     " farmer agriculture land pm-kisan ",
-		"खेत":       " land agriculture farmer kisan ",
-		"मछली":      " fishery fisheries fisherman matsya ",
-		"छात्रवृत्ति": " scholarship student education stipend ",
-		"पढ़ाई":     " education student scholarship ",
-		"लाड़ली":    " ladli behna woman mp financial samagra ",
-		"लाडली":     " ladli behna woman mp financial samagra ",
-		"लाडकी":     " ladli behna woman mp financial ",
-		"behna":     " ladli woman mp ",
-		"महिला":     " woman female ladli behna ",
-		"विधवा":     " widow pension woman destitution ",
-		"पेंशन":     " pension senior citizen old age widow ",
-		"आयुष्मान":  " ayushman pmjay health hospital medical ",
-		"ஆயுஷ்மான்": " ayushman pmjay health hospital medical ",
-		"ఆయుష్మాన్": " ayushman pmjay health hospital medical ",
-		"આયુષ્માન":  " ayushman pmjay health hospital medical ",
-		"इलाज":      " hospital health treatment ayushman ",
-		"अस्पताल":   " hospital health ayushman ",
-		"मुद्रा":    " mudra loan business msme ",
-		"মুদ্রা":     " mudra loan business msme ",
-		"முத்ரா":     " mudra loan business msme ",
-		"ముద్రా":     " mudra loan business msme ",
-		"મુદ્રા":     " mudra loan business msme ",
-		"लोन":       " loan mudra credit ",
-		"व्यापार":   " business enterprise mudra msme ",
-		"सिलाई":     " tailoring business mudra ",
-		"दुकान":     " shop retail business mudra ",
-		"आवास":      " awas house housing rural pucca kutcha ",
-		"আবাস":      " awas house housing rural pucca kutcha ",
-		"घर":        " house housing awas kutcha ",
-		"मकान":      " house housing awas ",
-		"सोलर":      " solar energy pump electricity ",
-		"दिव्यांग":   " disability divyang handicapped ",
-	}
-	for k, exp := range synonyms {
-		if strings.Contains(text, k) || strings.Contains(low, k) {
-			b.WriteString(exp)
-		}
-	}
-	return b.String()
 }
 
 func tokenize(s string) []string {

@@ -138,7 +138,7 @@ func LoadMySchemeDataset(path string, maxSchemes int) ([]ParsedScheme, error) {
 		var chunks []models.SchemeChunk
 		chunkIdx := 0
 		addSection := func(secTitle, rawText string) {
-			txt := strings.TrimSpace(rawText)
+			txt := cleanDatasetText(rawText)
 			if txt == "" || strings.EqualFold(txt, "Not Available") {
 				return
 			}
@@ -319,8 +319,15 @@ func inferPrimaryCategory(tags string) string {
 	}
 }
 
+func cleanDatasetText(s string) string {
+	s = strings.ReplaceAll(s, "�", " ")
+	s = strings.ReplaceAll(s, "", " ")
+	s = strings.ReplaceAll(s, "", " ")
+	return strings.TrimSpace(s)
+}
+
 func firstCleanSentence(s string, maxLen int) string {
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
+	s = cleanDatasetText(strings.ReplaceAll(s, "\n", " "))
 	if s == "" || strings.EqualFold(s, "Not Available") {
 		return ""
 	}

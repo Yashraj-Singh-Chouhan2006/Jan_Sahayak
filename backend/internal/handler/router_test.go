@@ -348,3 +348,83 @@ func TestMultilingualMissingDocPromptAndLineup(t *testing.T) {
 		t.Fatalf("expected ready ApplicationDraft after uploading missing ration_card, got %+v", resp2.ApplicationDraft)
 	}
 }
+
+
+func TestHindiOBCScholarshipAndAdversarialOutOfBoundsWithMyScheme(t *testing.T) {
+	mySchemePath := rag.ResolveMySchemeDatasetPath()
+	if mySchemePath == "" {
+		t.Skip("MyScheme dataset not present")
+	}
+	ctx := context.Background()
+	ai := gemini.NewDemoFallbackClient(1536)
+	mem := store.NewMemoryStore()
+	if _, _, err := rag.IngestFullKnowledgeBase(ctx, filepath.Join("..", "..", "data", "schemes"), mySchemePath, ai, mem, 0); err != nil {
+		t.Fatalf("ingest full kb: %v", err)
+	}
+	retriever := rag.NewRetriever(ai, mem)
+	orch := agent.NewOrchestrator(mem, ai, retriever)
+	r := handler.NewRouter(handler.Dependencies{
+		Store:          mem,
+		AI:             ai,
+		Storage:        storage.NewMemoryObjectStorage(),
+		Retriever:      retriever,
+		Orchestrator:   orch,
+		AllowedOrigins: []string{"http://localhost:3000"},
+		DemoMode:       true,
+	})
+
+	// 1. Exact Hindi query from user screenshot: "ओबीसी स्कॉलरशिप का फॉर्म भर दो"
+	obcBody, _ := json.Marshal(models.VoiceTurnRequest{
+		CitizenID:  store.DemoRameshCitizenID,
+		Transcript: "ओबीसी स्कॉलरशिप का फॉर्म भर दो",
+		Language:   "hi-IN",
+	})
+	req1 := httptest.NewRequest(http.MethodPost, "/api/v1/voice/turn", bytes.NewReader(obcBody))
+	req1.Header.Set("X-Demo-Role", "citizen")
+	rec1 := httptest.NewRecorder()
+	r.ServeHTTP(rec1, req1)
+	if rec1.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec1.Code)
+	}
+	var resp1 models.VoiceTurnResponse
+	_ = json.Unmarshal(rec1.Body.Bytes(), &resp1)
+
+	if len(resp1.MatchedSchemes) == 0 {
+		t.Fatalf("expected OBC scholarship match, got 0 schemes (intent=%q, reply=%q)", resp1.Intent, resp1.ReplyLocalized)
+	}
+	topName := strings.ToLower(resp1.MatchedSchemes[0].NameEn + " " + resp1.MatchedSchemes[0].Slug)
+	if strings.Contains(topName, "ladli") {
+		t.Fatalf("BUG reproduced: matched ladli-behna instead of OBC scholarship! got %+v", resp1.MatchedSchemes[0])
+	}
+	if !strings.Contains(topName, "obc") && !strings.Contains(topName, "scholarship") && !strings.Contains(topName, "pms") {
+		t.Fatalf("expected an OBC scholarship scheme, got %q (%q)", resp1.MatchedSchemes[0].NameEn, resp1.MatchedSchemes[0].Slug)
+	}
+	if len(resp1.MissingDocumentPrompts) == 0 {
+		t.Fatalf("expected missing doc prompt (e.g. caste_certificate) for Ramesh on OBC scholarship")
+	}
+
+	// 2. Adversarial out-of-bounds queries (including MP city name "Bhopal" & random Hindi chatter!)
+	for _, oobQuery := range []string{
+		"Tell me a joke about cats",
+		"Who is Virat Kohli?",
+		"Bhopal mein aaj dhoop kaisi hai",
+		"अरे भाई आज खाना क्या खाएं",
+	} {
+		oobBody, _ := json.Marshal(models.VoiceTurnRequest{
+			CitizenID:      store.DemoRameshCitizenID,
+			ConversationID: resp1.ConversationID,
+			Transcript:     oobQuery,
+			Language:       "hi-IN",
+		})
+		reqOOB := httptest.NewRequest(http.MethodPost, "/api/v1/voice/turn", bytes.NewReader(oobBody))
+		reqOOB.Header.Set("X-Demo-Role", "citizen")
+		recOOB := httptest.NewRecorder()
+		r.ServeHTTP(recOOB, reqOOB)
+		var respOOB models.VoiceTurnResponse
+		_ = json.Unmarshal(recOOB.Body.Bytes(), &respOOB)
+		if respOOB.Intent != "OUT_OF_SCOPE" || len(respOOB.MatchedSchemes) != 0 {
+			t.Fatalf("query %q expected OUT_OF_SCOPE with 0 matched schemes, got intent=%q matched=%+v",
+				oobQuery, respOOB.Intent, respOOB.MatchedSchemes)
+		}
+	}
+}

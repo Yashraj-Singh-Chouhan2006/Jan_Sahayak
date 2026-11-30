@@ -85,7 +85,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	// is genuinely continuing that active workflow (e.g. "No", "Yes", "submit", "I uploaded...").
 	// Any new question searches freely across all 2,066+ MyScheme records!
 	explicitSlug := rag.DetectExplicitSchemeSlug(req.Transcript)
-	continuing := isLikelyContinuation(req.Transcript)
+	continuing := conv.ActiveSchemeSlug != "" && explicitSlug == "" && isLikelyContinuation(req.Transcript)
 	targetHint := explicitSlug
 	activeSchemeForPrompt := ""
 	if targetHint == "" && continuing && conv.ActiveSchemeSlug != "" {
@@ -256,7 +256,18 @@ func isLikelyContinuation(transcript string) bool {
 	low := strings.ToLower(strings.TrimSpace(transcript))
 	words := strings.Fields(low)
 
-	// Explicit confirmation / upload / short answer phrases.
+	newTopicMarkers := []string{
+		"?", "weather", "cricket", "joke", "what", "who", "how", "why", "which",
+		"scholarship", "स्कॉलरशिप", "छात्रवृत्ति", "obc", "ओबीसी", "pension", "पेंशन",
+		"mudra", "ladli", "ayushman", "awas", "kisan", "matsya", "sukanya", "vishwakarma",
+		"क्या", "कौन", "कैसे", "मौसम",
+	}
+	for _, nt := range newTopicMarkers {
+		if strings.Contains(low, nt) || strings.Contains(transcript, nt) {
+			return false
+		}
+	}
+
 	continuationMarkers := []string{
 		"haan", "han", "yes", "nahi", "nahin", "no", "हाँ", "हां", "नहीं", "ना",
 		"married", "widow", "widowed", "divorced", "विवाहित", "विधवा",

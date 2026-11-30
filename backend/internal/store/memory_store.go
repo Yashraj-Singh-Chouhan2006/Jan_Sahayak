@@ -284,9 +284,11 @@ func (m *MemoryStore) SearchSchemeChunks(_ context.Context, queryText string, qu
 		cov := float64(matchedTermsCount[c.key]) / float64(len(qTokens))
 		vecSim := cosineSimilarity(queryVec, e.chunk.Embedding)
 
-		hybrid := (0.45 * normBM25) + (0.30 * cov) + (0.25 * vecSim)
+		// Reward chunks whose scheme title or tags explicitly match user query tokens.
+		titleTagCov := tokenCoverage(qTokens, sc.NameEn+" "+sc.Slug+" "+sc.Category)
+		hybrid := (0.35 * normBM25) + (0.25 * cov) + (0.25 * titleTagCov) + (0.15 * vecSim)
 		if st != "" && st != "ALL" && sc.StateCode == st {
-			hybrid += 0.04
+			hybrid += 0.05
 		}
 		if hybrid > 1.0 {
 			hybrid = 1.0
@@ -347,9 +349,12 @@ func isStopWord(t string) bool {
 	switch t {
 	case "the", "and", "for", "with", "that", "this", "from", "are", "was", "have", "has",
 		"will", "can", "you", "your", "any", "all", "under", "into", "not", "who", "what",
-		"how", "tell", "about", "please", "want", "need", "apply", "scheme", "yojana",
-		"ke", "liye", "kar", "karna", "hai", "hain", "mein", "ka", "ki", "ko", "se", "aur",
-		"user", "query", "state", "occupation", "gender", "section", "level":
+		"how", "why", "when", "where", "which", "tell", "about", "please", "want", "need",
+		"give", "fill", "apply", "form", "scheme", "schemes", "yojana", "today", "now",
+		"ke", "liye", "kar", "karna", "karo", "bhar", "batao", "hai", "hain", "mein", "ka", "ki", "ko", "se", "aur",
+		"do", "de", "mera", "meri", "mere", "mujhe", "hum", "aap", "kya", "kaise", "kaun", "kitna",
+		"user", "query", "state", "occupation", "gender", "section", "level", "overview", "benefits",
+		"का", "के", "की", "को", "से", "में", "है", "हैं", "और", "पर", "लिए", "कर", "करो", "करना", "भर", "दो", "फॉर्म", "योजना":
 		return true
 	default:
 		return false
