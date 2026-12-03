@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS users_profile (
 -- 2. Citizens (Beneficiary entities; a citizen owns 1 row, a CSC operator manages many)
 CREATE TABLE IF NOT EXISTS citizens (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    managed_by_user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    managed_by_user_id UUID NOT NULL,
     full_name TEXT NOT NULL,
     phone TEXT,
     state_code TEXT NOT NULL DEFAULT 'ALL',
@@ -50,6 +50,9 @@ CREATE TABLE IF NOT EXISTS citizen_documents (
         'ration_card',
         'samagra_id',
         'domicile_certificate',
+        'marksheet_10',
+        'marksheet_12',
+        'birth_certificate',
         'photo',
         'other'
     )),
@@ -110,12 +113,14 @@ CREATE TABLE IF NOT EXISTS scheme_chunks (
 CREATE INDEX IF NOT EXISTS idx_scheme_chunks_scheme_id ON scheme_chunks (scheme_id);
 CREATE INDEX IF NOT EXISTS idx_scheme_chunks_embedding_hnsw
     ON scheme_chunks USING hnsw (embedding vector_cosine_ops);
+CREATE INDEX IF NOT EXISTS idx_scheme_chunks_fts
+    ON scheme_chunks USING gin (to_tsvector('english', content));
 
 -- 6. Voice / Chat Conversations
 CREATE TABLE IF NOT EXISTS conversations (
     id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
     citizen_id UUID NOT NULL REFERENCES citizens(id) ON DELETE CASCADE,
-    initiated_by_user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    initiated_by_user_id UUID NOT NULL,
     active_scheme_slug TEXT,
     collected_answers JSONB NOT NULL DEFAULT '{}'::jsonb,
     status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'completed', 'archived')),
@@ -145,7 +150,7 @@ CREATE TABLE IF NOT EXISTS applications (
     citizen_id UUID NOT NULL REFERENCES citizens(id) ON DELETE CASCADE,
     scheme_id UUID NOT NULL REFERENCES schemes(id) ON DELETE RESTRICT,
     conversation_id UUID REFERENCES conversations(id) ON DELETE SET NULL,
-    created_by_user_id UUID NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
+    created_by_user_id UUID NOT NULL,
     form_data JSONB NOT NULL DEFAULT '{}'::jsonb,
     field_provenance JSONB NOT NULL DEFAULT '{}'::jsonb,
     missing_required_fields JSONB NOT NULL DEFAULT '[]'::jsonb,

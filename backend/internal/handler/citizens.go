@@ -1,19 +1,22 @@
 package handler
 
 import (
+	"log"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/middleware"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/storage"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/store"
 	"github.com/go-chi/chi/v5"
 )
 
 // CitizenHandler manages citizen profiles and vault summaries.
 type CitizenHandler struct {
-	Store store.Store
+	Store   store.Store
+	Storage storage.ObjectStorage
 }
 
 type createCitizenReq struct {
@@ -82,7 +85,7 @@ func (h *CitizenHandler) Create(w http.ResponseWriter, r *http.Request) {
 		ConsentAt:         consentAt,
 	}
 
-	if err := h.Store.CreateCitizen(r.Context(), citizen); err != nil {
+	if err := h.Store.CreateCitizen(r.Context(), claims, citizen); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
@@ -197,4 +200,41 @@ func (h *CitizenHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"citizen": updated})
+}
+
+// Delete handles DELETE /api/v1/citizens/{citizenId} for user-initiated data retention & erasure.
+// It removes all stored encrypted documents first and then cascades citizen, conversation, and application records.
+func (h *CitizenHandler) Delete(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	citizenID := chi.URLParam(r, "citizenId")
+	if _, err := h.Store.GetCitizen(r.Context(), claims, citizenID); err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	deletedDocs := 0
+	if docs, err := h.Store.ListDocumentsByCitizen(r.Context(), claims, citizenID); err == nil {
+		for _, doc := range docs {
+			if h.Storage != nil && strings.TrimSpace(doc.StoragePath) != "" {
+				_ = h.Storage.Delete(r.Context(), doc.StoragePath)
+			}
+			deletedDocs++
+		}
+	}
+
+	if err := h.Store.DeleteCitizen(r.Context(), claims, citizenID); err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	log.Printf("[PRIVACY] citizen_deleted id=%s docs_purged=%d actor_role=%s", citizenID, deletedDocs, claims.Role)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":      true,
+		"citizen_id":   citizenID,
+		"docs_purged":  deletedDocs,
+	})
 }

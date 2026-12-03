@@ -151,25 +151,30 @@ func ParseSchemeMarkdown(markdown, filename string) (ParsedScheme, error) {
 	}, nil
 }
 
-// ChunkTextWithOverlap splits text cleanly on paragraph/word boundaries with character overlap.
+// ChunkTextWithOverlap splits text cleanly on rune/paragraph/word boundaries so multi-byte
+// Indic scripts (Devanagari, Tamil, Bengali, etc.) never suffer mid-codepoint UTF-8 corruption.
 func ChunkTextWithOverlap(text string, maxChars, overlap int) []string {
 	text = strings.TrimSpace(text)
-	if len(text) <= maxChars {
+	runes := []rune(text)
+	if len(runes) <= maxChars {
 		return []string{text}
 	}
 
 	var chunks []string
 	start := 0
-	for start < len(text) {
+	for start < len(runes) {
 		end := start + maxChars
-		if end >= len(text) {
-			chunks = append(chunks, strings.TrimSpace(text[start:]))
+		if end >= len(runes) {
+			chunk := strings.TrimSpace(string(runes[start:]))
+			if chunk != "" {
+				chunks = append(chunks, chunk)
+			}
 			break
 		}
-		// Backtrack to nearest newline or space for clean boundary.
+		// Backtrack on rune boundaries to nearest newline or space.
 		cut := end
 		for cut > start+maxChars/2 {
-			if text[cut] == '\n' || text[cut] == ' ' {
+			if runes[cut] == '\n' || runes[cut] == ' ' {
 				break
 			}
 			cut--
@@ -177,7 +182,10 @@ func ChunkTextWithOverlap(text string, maxChars, overlap int) []string {
 		if cut <= start+maxChars/2 {
 			cut = end
 		}
-		chunks = append(chunks, strings.TrimSpace(text[start:cut]))
+		chunk := strings.TrimSpace(string(runes[start:cut]))
+		if chunk != "" {
+			chunks = append(chunks, chunk)
+		}
 		nextStart := cut - overlap
 		if nextStart <= start {
 			nextStart = cut

@@ -30,6 +30,11 @@ func main() {
 		if err != nil {
 			log.Fatalf("failed to initialize Gemini client: %v", err)
 		}
+		embModel, err := live.ResolveWorkingEmbeddingModel(ctx, cfg.GeminiEmbeddingModel, "gemini-embedding-001", "text-embedding-004")
+		if err != nil {
+			log.Fatalf("Gemini embedding verification failed: %v", err)
+		}
+		log.Printf("Verified Gemini embedder: %s (%dd)", embModel, cfg.GeminiEmbeddingDim)
 		ai = live
 	} else {
 		log.Println("GEMINI_API_KEY not set; using deterministic hybrid embedder")

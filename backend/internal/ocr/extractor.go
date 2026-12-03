@@ -36,10 +36,13 @@ func SanitizeExtractedFields(docType string, fields map[string]any) map[string]a
 			if k == "ifsc_code" {
 				trimmed = strings.ToUpper(trimmed)
 			}
-			// Always mask 12-digit Aadhaar sequences wherever they appear.
-			trimmed = MaskAadhaarString(trimmed)
-			if (docType == "aadhaar" || strings.Contains(k, "aadhaar")) && len(trimmed) == 12 && isAllDigits(trimmed) {
-				trimmed = "XXXX-XXXX-" + trimmed[8:]
+			// Never mistake a valid bank account or Samagra ID for Aadhaar, while masking 12-digit
+			// Aadhaar sequences everywhere else (including free text, address, and previews).
+			if k != "account_number" && k != "bank_account_no" && k != "samagra_id" {
+				trimmed = MaskAadhaarString(trimmed)
+				if (docType == "aadhaar" || strings.Contains(k, "aadhaar")) && len(trimmed) == 12 && isAllDigits(trimmed) {
+					trimmed = "XXXX-XXXX-" + trimmed[8:]
+				}
 			}
 			sanitized[k] = trimmed
 		default:

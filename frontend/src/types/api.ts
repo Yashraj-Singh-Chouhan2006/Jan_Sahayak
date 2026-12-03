@@ -1,12 +1,74 @@
 export type DemoRole = "citizen" | "csc_operator";
 
+export interface AuthUser {
+  user_id: string;
+  role: DemoRole | "admin";
+  email?: string;
+  phone?: string;
+}
+
+export interface FirebasePublicConfig {
+  enabled: boolean;
+  apiKey?: string;
+  authDomain?: string;
+  projectId?: string;
+  appId?: string;
+}
+
+export interface AuthConfigResponse {
+  auth_modes: string[];
+  otp_length: number;
+  demo_mode: boolean;
+  firebase: FirebasePublicConfig;
+  demo_accounts: Array<{
+    label: string;
+    phone: string;
+    role: DemoRole;
+  }>;
+}
+
+export interface SendOTPResponse {
+  challenge_id: string;
+  phone: string;
+  role: DemoRole;
+  otp_length: number;
+  expires_in_seconds: number;
+  delivery_channel: string;
+  dev_otp?: string;
+}
+
+export interface AuthSessionResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  auth_provider: string;
+  user: AuthUser;
+  citizen: CitizenSummary | null;
+  citizens: CitizenSummary[];
+}
+
+export interface AuthMeResponse {
+  user: AuthUser;
+  citizen: CitizenSummary | null;
+  citizens: CitizenSummary[];
+}
+
 export interface HealthResponse {
   status: string;
   db: string;
   store_mode: string;
   ai_provider: string;
+  is_generative?: boolean;
   storage_mode: string;
   demo_mode: boolean;
+}
+
+export interface AIStatusResponse {
+  is_generative: boolean;
+  provider_kind: "gemini" | "ollama" | "local_fallback" | string;
+  provider_name: string;
+  model?: string;
+  can_configure_in_ui?: boolean;
 }
 
 export interface ProvenanceEntry {
@@ -60,6 +122,14 @@ export interface CitizenDocument {
   created_at: string;
 }
 
+export interface FormFieldSpec {
+  key: string;
+  label_en: string;
+  label_hi: string;
+  type: string;
+  required: boolean;
+}
+
 export interface Scheme {
   id: string;
   slug: string;
@@ -72,13 +142,8 @@ export interface Scheme {
   benefit_summary_en: string;
   benefit_summary_hi: string;
   required_docs: string[];
-  form_schema?: Array<{
-    key: string;
-    label_en: string;
-    label_hi: string;
-    type: string;
-    required: boolean;
-  }>;
+  source_url?: string;
+  form_schema?: FormFieldSpec[];
 }
 
 export interface SchemeChunk {
@@ -173,9 +238,92 @@ export interface Application {
   rejection_risks: RejectionRisk[];
   risk_level: "LOW" | "MEDIUM" | "HIGH";
   status: "draft" | "ready" | "submitted" | "rejected";
+  submission_mode?: string;
+  disclaimer?: string;
   tracking_ref?: string;
+  portal_state:
+    | "DRAFT"
+    | "READY_TO_APPLY"
+    | "PORTAL_OPENED"
+    | "AWAITING_USER_ACTION"
+    | "READY_FOR_FINAL_REVIEW"
+    | "SUBMITTED"
+    | "PENDING_VERIFICATION"
+    | "APPROVED"
+    | "REJECTED"
+    | "FAILED"
+    | string;
+  external_ref?: string;
+  portal_name?: string;
+  submission_evidence?: Record<string, unknown>;
+  status_verification_source?: string;
+  portal_submitted_at?: string;
+  portal_last_error?: string;
   submitted_at?: string;
   updated_at: string;
+}
+
+export interface PortalFieldMapping {
+  internal_field: string;
+  portal_label_hints: string[];
+  verified_dom_selectors: string[];
+  input_type: string;
+  sensitive_mask?: boolean;
+  depends_on?: string;
+  human_gate?: string;
+  portal_step: string;
+  notes?: string;
+}
+
+export interface PortalRegistryEntry {
+  scheme_id: string;
+  scheme_name_en: string;
+  official_portal_url: string;
+  application_url: string;
+  integration_method: "official_api" | "browser_assisted" | "guided_handoff" | string;
+  required_fields: string[];
+  optional_fields: string[];
+  field_mappings: PortalFieldMapping[];
+  document_requirements: string[];
+  authentication_requirements: string[];
+  human_intervention_steps: string[];
+  submission_verification_method: string;
+  integration_status: "verified" | "partial_unverified_dom" | "guided_only" | string;
+  live_dom_verified: boolean;
+  last_verified_at: string;
+  terms_summary: string;
+}
+
+export interface PortalSessionPlan {
+  application_id: string;
+  scheme_slug: string;
+  integration_method: string;
+  integration_status: string;
+  live_dom_verified: boolean;
+  official_portal_url: string;
+  application_url: string;
+  portal_state: string;
+  validation: {
+    ready: boolean;
+    missing_fields: string[];
+    invalid_fields: string[];
+    dependency_warnings: string[];
+    high_risk_blockers: string[];
+  };
+  populated_fields: Array<{
+    internal_field: string;
+    value?: unknown;
+    portal_label_hints: string[];
+    verified_dom_selectors: string[];
+    input_type: string;
+    depends_on?: string;
+    human_gate?: string;
+    portal_step: string;
+  }>;
+  human_required_gates: string[];
+  human_intervention_steps: string[];
+  privacy_notice: string;
+  final_review_required: boolean;
 }
 
 export interface VoiceTurnResponse {

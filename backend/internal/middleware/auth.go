@@ -20,24 +20,33 @@ const (
 	DemoCitizenUserID = "00000000-0000-0000-0000-000000000002"
 )
 
-// AuthConfig controls JWT verification vs local dummy-data demo mode.
+// AuthConfig controls JWT verification (OTP/Supabase) vs local dummy-data demo mode.
 type AuthConfig struct {
-	JWTSecret string
-	DemoMode  bool
+	JWTSecret    string
+	OTPJWTSecret string
+	DemoMode     bool
 }
 
-// RequireAuth validates Supabase Bearer JWTs when JWTSecret is set.
-// Only when DemoMode is true AND JWTSecret is empty (local dummy-data development)
-// does it bind seeded demo claims based on the X-Demo-Role header.
+// RequireAuth validates Bearer JWTs (Supabase JWT when JWTSecret is set, or OTP session JWT
+// via OTPJWTSecret). Only when DemoMode is true AND JWTSecret is empty AND no Authorization
+// header is provided does it honor explicit X-Demo-Role headers for local dev/testing.
 func RequireAuth(cfg AuthConfig) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			authHeader := strings.TrimSpace(r.Header.Get("Authorization"))
 
-			if cfg.JWTSecret != "" {
-				claims, err := parseSupabaseJWT(authHeader, cfg.JWTSecret)
+			if authHeader != "" {
+				secret := cfg.JWTSecret
+				if secret == "" {
+					secret = cfg.OTPJWTSecret
+				}
+				if secret == "" {
+					writeAuthError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Token verification secret not configured")
+					return
+				}
+				claims, err := parseJWT(authHeader, secret)
 				if err != nil {
-					writeAuthError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid or missing bearer token")
+					writeAuthError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Invalid or expired bearer token")
 					return
 				}
 				ctx := context.WithValue(r.Context(), claimsContextKey{}, claims)
@@ -45,25 +54,41 @@ func RequireAuth(cfg AuthConfig) func(http.Handler) http.Handler {
 				return
 			}
 
+			if cfg.JWTSecret != "" {
+				writeAuthError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing bearer authorization token")
+				return
+			}
+
 			if !cfg.DemoMode {
-				writeAuthError(w, http.StatusUnauthorized, "AUTH_NOT_CONFIGURED", "SUPABASE_JWT_SECRET is required outside DEMO_MODE")
+				writeAuthError(w, http.StatusUnauthorized, "AUTH_NOT_CONFIGURED", "Authorization token is required outside DEMO_MODE")
 				return
 			}
 
 			role := strings.TrimSpace(strings.ToLower(r.Header.Get("X-Demo-Role")))
+			if role == "" {
+				writeAuthError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Login with OTP (Bearer token) or set X-Demo-Role in local demo mode")
+				return
+			}
+
 			var demoClaims models.UserClaims
-			if role == "citizen" {
+			switch role {
+			case "citizen":
 				demoClaims = models.UserClaims{
 					UserID: DemoCitizenUserID,
 					Role:   "citizen",
 					Email:  "ramesh.demo@jansahayak.local",
+					Phone:  "+919826012345",
 				}
-			} else {
+			case "csc_operator":
 				demoClaims = models.UserClaims{
 					UserID: DemoOperatorUserID,
 					Role:   "csc_operator",
 					Email:  "vikram.csc@jansahayak.local",
+					Phone:  "+919999999999",
 				}
+			default:
+				writeAuthError(w, http.StatusForbidden, "INVALID_DEMO_ROLE", "X-Demo-Role must be 'citizen' or 'csc_operator'")
+				return
 			}
 
 			ctx := context.WithValue(r.Context(), claimsContextKey{}, demoClaims)
@@ -78,7 +103,7 @@ func ClaimsFromContext(ctx context.Context) (models.UserClaims, bool) {
 	return claims, ok
 }
 
-func parseSupabaseJWT(authHeader, secret string) (models.UserClaims, error) {
+func parseJWT(authHeader, secret string) (models.UserClaims, error) {
 	if !strings.HasPrefix(strings.ToLower(authHeader), "bearer ") {
 		return models.UserClaims{}, errors.New("missing bearer prefix")
 	}
@@ -107,16 +132,16 @@ func parseSupabaseJWT(authHeader, secret string) (models.UserClaims, error) {
 		return models.UserClaims{}, errors.New("missing sub claim")
 	}
 	email, _ := mapClaims["email"].(string)
+	phone, _ := mapClaims["phone"].(string)
 
+	// SECURITY: Trust ONLY server-controlled app_metadata.role (never client-editable user_metadata).
 	role := "citizen"
 	if appMeta, ok := mapClaims["app_metadata"].(map[string]any); ok {
-		if r, ok := appMeta["role"].(string); ok && r != "" {
-			role = r
-		}
-	}
-	if userMeta, ok := mapClaims["user_metadata"].(map[string]any); ok && role == "citizen" {
-		if r, ok := userMeta["role"].(string); ok && r != "" {
-			role = r
+		if r, ok := appMeta["role"].(string); ok {
+			switch strings.ToLower(strings.TrimSpace(r)) {
+			case "admin", "csc_operator", "citizen":
+				role = strings.ToLower(strings.TrimSpace(r))
+			}
 		}
 	}
 
@@ -124,6 +149,7 @@ func parseSupabaseJWT(authHeader, secret string) (models.UserClaims, error) {
 		UserID: sub,
 		Role:   role,
 		Email:  email,
+		Phone:  phone,
 	}, nil
 }
 

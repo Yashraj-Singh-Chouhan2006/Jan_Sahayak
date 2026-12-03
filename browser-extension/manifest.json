@@ -1,0 +1,33 @@
+{
+  "manifest_version": 3,
+  "name": "JanSahayak Portal Co-Pilot",
+  "version": "0.2.0",
+  "description": "User-controlled assistive form co-pilot for official Indian government welfare portals (PM-KISAN RegistrationFormupdated.aspx). Stops strictly at Aadhaar, CAPTCHA, OTP, Consent, and Submit.",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": [
+    "https://pmkisan.gov.in/*",
+    "http://localhost:3000/*",
+    "http://127.0.0.1:3000/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://localhost:3000/*", "http://127.0.0.1:3000/*"],
+      "js": ["bridge.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://pmkisan.gov.in/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "JanSahayak Portal Co-Pilot"
+  }
+}

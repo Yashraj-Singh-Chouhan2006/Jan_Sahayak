@@ -7,6 +7,7 @@ type UserClaims struct {
 	UserID string `json:"user_id"`
 	Role   string `json:"role"` // "citizen" | "csc_operator" | "admin"
 	Email  string `json:"email,omitempty"`
+	Phone  string `json:"phone,omitempty"`
 }
 
 // ProvenanceEntry tracks which document or conversation turn populated a field.
@@ -260,9 +261,18 @@ type Application struct {
 	MissingRequiredFields []string                   `json:"missing_required_fields"`
 	RejectionRisks        []RejectionRisk            `json:"rejection_risks"`
 	RiskLevel             string                     `json:"risk_level"` // "LOW" | "MEDIUM" | "HIGH"
-	Status                string                     `json:"status"`     // "draft" | "ready" | "submitted" | "rejected"
-	TrackingRef           string                     `json:"tracking_ref,omitempty"`
-	SubmittedAt           *time.Time                 `json:"submitted_at,omitempty"`
+	Status                   string                     `json:"status"`     // "draft" | "ready" | "submitted" | "rejected"
+	SubmissionMode           string                     `json:"submission_mode,omitempty"` // "local_packet_prepared"
+	Disclaimer               string                     `json:"disclaimer,omitempty"`
+	TrackingRef              string                     `json:"tracking_ref,omitempty"`
+	PortalState              string                     `json:"portal_state"`
+	ExternalRef              string                     `json:"external_ref,omitempty"`
+	PortalName               string                     `json:"portal_name,omitempty"`
+	SubmissionEvidence       map[string]any             `json:"submission_evidence,omitempty"`
+	StatusVerificationSource string                     `json:"status_verification_source,omitempty"`
+	PortalSubmittedAt        *time.Time                 `json:"portal_submitted_at,omitempty"`
+	PortalLastError          string                     `json:"portal_last_error,omitempty"`
+	SubmittedAt              *time.Time                 `json:"submitted_at,omitempty"`
 	CreatedAt             time.Time                  `json:"created_at"`
 	UpdatedAt             time.Time                  `json:"updated_at"`
 }

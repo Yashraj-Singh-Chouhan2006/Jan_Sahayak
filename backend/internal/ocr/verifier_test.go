@@ -105,3 +105,29 @@ func TestParseOCRTextFieldsAndLineupCatalog(t *testing.T) {
 		t.Fatalf("unexpected lineup statuses: %+v", statusByType)
 	}
 }
+
+func TestSanitizeExtractedFields_PreservesBankAccountAndSamagraID(t *testing.T) {
+	sanitized := ocr.SanitizeExtractedFields("bank_passbook", map[string]any{
+		"account_number":  "309182736455",
+		"bank_account_no": "998877665544",
+		"samagra_id":      "104829315012",
+		"address":         "Ward 4 Near Temple Aadhaar 123456789012 Sehore",
+		"ifsc_code":       "sbin0001234",
+	})
+
+	if sanitized["account_number"] != "309182736455" {
+		t.Fatalf("12-digit bank account_number was wrongly masked as Aadhaar: %v", sanitized["account_number"])
+	}
+	if sanitized["bank_account_no"] != "998877665544" {
+		t.Fatalf("12-digit bank_account_no was wrongly masked as Aadhaar: %v", sanitized["bank_account_no"])
+	}
+	if sanitized["samagra_id"] != "104829315012" {
+		t.Fatalf("samagra_id was wrongly masked: %v", sanitized["samagra_id"])
+	}
+	if sanitized["address"] != "Ward 4 Near Temple Aadhaar XXXX-XXXX-9012 Sehore" {
+		t.Fatalf("expected free-text Aadhaar in address to be masked, got %v", sanitized["address"])
+	}
+	if sanitized["ifsc_code"] != "SBIN0001234" {
+		t.Fatalf("expected uppercase IFSC, got %v", sanitized["ifsc_code"])
+	}
+}

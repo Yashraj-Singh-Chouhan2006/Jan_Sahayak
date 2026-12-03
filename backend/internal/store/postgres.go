@@ -162,11 +162,22 @@ func (p *PostgresStore) SearchSchemeChunks(ctx context.Context, queryText string
 		limit = 8
 	}
 	st := strings.ToUpper(strings.TrimSpace(stateCode))
+	orTSQuery := buildPostgresORTSQuery(queryText)
+	poolLimit := limit * 4
+	if poolLimit < 24 {
+		poolLimit = 24
+	}
+
+	// Uses indexed to_tsvector('english', sc.content) matching idx_scheme_chunks_fts GIN index
+	// paired with pgvector HNSW cosine similarity and soft state-code affinity boost.
 	rows, err := p.pool.Query(ctx, `
 		SELECT sc.id, sc.scheme_id, s.slug, s.name_en, s.name_hi,
 		       sc.chunk_index, sc.section_title, sc.content, sc.metadata,
-		       (0.75 * (1 - (sc.embedding <=> $1))) +
-		       (0.25 * LEAST(1.0, ts_rank_cd(to_tsvector('english', sc.content), plainto_tsquery('english', $5)))) AS similarity
+		       LEAST(1.0,
+		         (0.68 * (1 - (sc.embedding <=> $1))) +
+		         (0.28 * CASE WHEN $5 = '' THEN 0.0 ELSE LEAST(1.0, ts_rank_cd(to_tsvector('english', sc.content), to_tsquery('english', $5))) END) +
+		         (CASE WHEN $2 <> '' AND $2 <> 'ALL' AND s.state_code = $2 THEN 0.04 ELSE 0.0 END)
+		       ) AS similarity
 		FROM scheme_chunks sc
 		JOIN schemes s ON s.id = sc.scheme_id
 		WHERE s.is_active = TRUE
@@ -174,13 +185,13 @@ func (p *PostgresStore) SearchSchemeChunks(ctx context.Context, queryText string
 		  AND ($3 = '' OR s.slug = $3)
 		ORDER BY similarity DESC
 		LIMIT $4
-	`, pgvector.NewVector(queryVec), st, schemeSlug, limit, queryText)
+	`, pgvector.NewVector(queryVec), st, schemeSlug, poolLimit, orTSQuery)
 	if err != nil {
 		return nil, fmt.Errorf("search scheme chunks: %w", err)
 	}
 	defer rows.Close()
 
-	var out []models.SchemeChunk
+	var candidates []models.SchemeChunk
 	for rows.Next() {
 		var ch models.SchemeChunk
 		var metaBytes []byte
@@ -189,12 +200,74 @@ func (p *PostgresStore) SearchSchemeChunks(ctx context.Context, queryText string
 			return nil, err
 		}
 		_ = json.Unmarshal(metaBytes, &ch.Metadata)
-		out = append(out, ch)
+		candidates = append(candidates, ch)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if schemeSlug != "" || len(candidates) <= limit {
+		if len(candidates) > limit {
+			candidates = candidates[:limit]
+		}
+		return candidates, nil
+	}
+
+	// Mirror MemoryStore per-scheme diversity cap so one scheme never floods top-K slots.
+	maxPerScheme := 2
+	if limit < 4 {
+		maxPerScheme = 1
+	}
+	counts := make(map[string]int, limit)
+	var out, overflow []models.SchemeChunk
+	for _, ch := range candidates {
+		if counts[ch.SchemeSlug] < maxPerScheme {
+			counts[ch.SchemeSlug]++
+			out = append(out, ch)
+			if len(out) >= limit {
+				break
+			}
+		} else {
+			overflow = append(overflow, ch)
+		}
+	}
+	for i := 0; len(out) < limit && i < len(overflow); i++ {
+		out = append(out, overflow[i])
+	}
+	return out, nil
 }
 
-func (p *PostgresStore) CreateCitizen(ctx context.Context, c *models.Citizen) error {
+// buildPostgresORTSQuery turns expanded search terms into a safe OR-joined to_tsquery string
+// so synonym expansions don't collapse results via plainto_tsquery's strict AND semantics.
+func buildPostgresORTSQuery(raw string) string {
+	toks := uniqueMeaningfulTokens(raw)
+	var clean []string
+	for _, t := range toks {
+		var b strings.Builder
+		for _, r := range t {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				b.WriteRune(r)
+			}
+		}
+		if b.Len() >= 2 {
+			clean = append(clean, b.String())
+			if len(clean) >= 16 {
+				break
+			}
+		}
+	}
+	return strings.Join(clean, " | ")
+}
+
+func (p *PostgresStore) CreateCitizen(ctx context.Context, claims models.UserClaims, c *models.Citizen) error {
+	if claims.Role != "admin" {
+		if claims.UserID == "" || (c.ManagedByUserID != "" && c.ManagedByUserID != claims.UserID) {
+			return ErrForbidden
+		}
+		c.ManagedByUserID = claims.UserID
+	} else if c.ManagedByUserID == "" {
+		c.ManagedByUserID = claims.UserID
+	}
 	if c.ID == "" {
 		c.ID = uuid.NewString()
 	}
@@ -276,42 +349,96 @@ func (p *PostgresStore) GetCitizen(ctx context.Context, claims models.UserClaims
 	return &s, nil
 }
 
-func (p *PostgresStore) UpdateCitizen(ctx context.Context, claims models.UserClaims, c *models.Citizen) error {
-	existing, err := p.GetCitizen(ctx, claims, c.ID)
+func (p *PostgresStore) GetCitizenByPhone(ctx context.Context, phone string) (*models.CitizenSummary, error) {
+	ph := strings.TrimSpace(phone)
+	if ph == "" {
+		return nil, ErrNotFound
+	}
+	row := p.pool.QueryRow(ctx, `
+		SELECT id, managed_by_user_id, full_name, COALESCE(phone, ''), state_code, COALESCE(district, ''),
+		       preferred_lang, profile_data, profile_provenance, consent_given, consent_at, created_at, updated_at
+		FROM citizens WHERE phone = $1 ORDER BY created_at ASC LIMIT 1
+	`, ph)
+	c, err := scanCitizen(row)
 	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	docs, err := p.listDocsRaw(ctx, c.ID)
+	if err != nil {
+		return nil, err
+	}
+	s := summarizeCitizen(c, docs)
+	return &s, nil
+}
+
+func (p *PostgresStore) UpdateCitizen(ctx context.Context, claims models.UserClaims, c *models.Citizen) error {
+	if _, err := p.GetCitizen(ctx, claims, c.ID); err != nil {
 		return err
 	}
-	_ = existing
 	profileJSON, _ := json.Marshal(c.ProfileData)
 	provJSON, _ := json.Marshal(c.ProfileProvenance)
-	return p.pool.QueryRow(ctx, `
+	err := p.pool.QueryRow(ctx, `
 		UPDATE citizens
 		SET full_name=$2, phone=$3, state_code=$4, district=$5, preferred_lang=$6,
 		    profile_data=$7, profile_provenance=$8, consent_given=$9, consent_at=$10, updated_at=NOW()
-		WHERE id=$1
+		WHERE id=$1 AND ($11 = 'admin' OR managed_by_user_id = $12)
 		RETURNING updated_at
 	`, c.ID, c.FullName, c.Phone, c.StateCode, c.District, c.PreferredLang,
-		profileJSON, provJSON, c.ConsentGiven, c.ConsentAt).Scan(&c.UpdatedAt)
+		profileJSON, provJSON, c.ConsentGiven, c.ConsentAt, claims.Role, claims.UserID).Scan(&c.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	return err
 }
 
-func (p *PostgresStore) CreateDocument(ctx context.Context, doc *models.CitizenDocument) error {
+func (p *PostgresStore) DeleteCitizen(ctx context.Context, claims models.UserClaims, citizenID string) error {
+	if _, err := p.GetCitizen(ctx, claims, citizenID); err != nil {
+		return err
+	}
+	tag, err := p.pool.Exec(ctx, `
+		DELETE FROM citizens
+		WHERE id = $1 AND ($2 = 'admin' OR managed_by_user_id = $3)
+	`, citizenID, claims.Role, claims.UserID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrForbidden
+	}
+	return nil
+}
+
+func (p *PostgresStore) CreateDocument(ctx context.Context, claims models.UserClaims, doc *models.CitizenDocument) error {
+	if _, err := p.GetCitizen(ctx, claims, doc.CitizenID); err != nil {
+		return err
+	}
 	if doc.ID == "" {
 		doc.ID = uuid.NewString()
 	}
 	extJSON, _ := json.Marshal(doc.ExtractedData)
 	confJSON, _ := json.Marshal(doc.FieldConfidences)
 	warnJSON, _ := json.Marshal(doc.ValidationWarnings)
-	return p.pool.QueryRow(ctx, `
+	err := p.pool.QueryRow(ctx, `
 		INSERT INTO citizen_documents (
 			id, citizen_id, doc_type, original_filename, mime_type, storage_path,
 			ocr_status, image_quality, extracted_data, field_confidences,
 			validation_warnings, is_verified_by_user, issued_at, expires_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULLIF($13,'')::date,NULLIF($14,'')::date)
+		)
+		SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULLIF($13,'')::date, NULLIF($14,'')::date
+		FROM citizens c
+		WHERE c.id = $2 AND ($15 = 'admin' OR c.managed_by_user_id = $16)
 		RETURNING created_at, updated_at
 	`, doc.ID, doc.CitizenID, doc.DocType, doc.OriginalFilename, doc.MimeType, doc.StoragePath,
 		doc.OCRStatus, doc.ImageQuality, extJSON, confJSON, warnJSON, doc.IsVerifiedByUser,
-		doc.IssuedAt, doc.ExpiresAt,
+		doc.IssuedAt, doc.ExpiresAt, claims.Role, claims.UserID,
 	).Scan(&doc.CreatedAt, &doc.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	return err
 }
 
 func (p *PostgresStore) ListDocumentsByCitizen(ctx context.Context, claims models.UserClaims, citizenID string) ([]models.CitizenDocument, error) {
@@ -370,37 +497,71 @@ func (p *PostgresStore) GetDocument(ctx context.Context, claims models.UserClaim
 	return &d, nil
 }
 
-func (p *PostgresStore) UpdateDocument(ctx context.Context, doc *models.CitizenDocument) error {
+func (p *PostgresStore) UpdateDocument(ctx context.Context, claims models.UserClaims, doc *models.CitizenDocument) error {
 	extJSON, _ := json.Marshal(doc.ExtractedData)
 	confJSON, _ := json.Marshal(doc.FieldConfidences)
 	warnJSON, _ := json.Marshal(doc.ValidationWarnings)
-	return p.pool.QueryRow(ctx, `
-		UPDATE citizen_documents
+	err := p.pool.QueryRow(ctx, `
+		UPDATE citizen_documents d
 		SET doc_type=$2, ocr_status=$3, image_quality=$4, extracted_data=$5,
 		    field_confidences=$6, validation_warnings=$7, is_verified_by_user=$8, updated_at=NOW()
-		WHERE id=$1
-		RETURNING updated_at
-	`, doc.ID, doc.DocType, doc.OCRStatus, doc.ImageQuality, extJSON, confJSON, warnJSON, doc.IsVerifiedByUser).Scan(&doc.UpdatedAt)
+		FROM citizens c
+		WHERE d.id=$1 AND d.citizen_id = c.id
+		  AND ($9 = 'admin' OR c.managed_by_user_id = $10)
+		RETURNING d.updated_at
+	`, doc.ID, doc.DocType, doc.OCRStatus, doc.ImageQuality, extJSON, confJSON, warnJSON, doc.IsVerifiedByUser, claims.Role, claims.UserID).Scan(&doc.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p.resolveScopedWriteErr(ctx, "citizen_documents", doc.ID)
+	}
+	return err
 }
 
 func (p *PostgresStore) DeleteDocument(ctx context.Context, claims models.UserClaims, docID string) error {
 	if _, err := p.GetDocument(ctx, claims, docID); err != nil {
 		return err
 	}
-	_, err := p.pool.Exec(ctx, `DELETE FROM citizen_documents WHERE id = $1`, docID)
-	return err
+	tag, err := p.pool.Exec(ctx, `
+		DELETE FROM citizen_documents d
+		USING citizens c
+		WHERE d.id = $1 AND d.citizen_id = c.id
+		  AND ($2 = 'admin' OR c.managed_by_user_id = $3)
+	`, docID, claims.Role, claims.UserID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return p.resolveScopedWriteErr(ctx, "citizen_documents", docID)
+	}
+	return nil
 }
 
-func (p *PostgresStore) CreateConversation(ctx context.Context, conv *models.Conversation) error {
+func (p *PostgresStore) CreateConversation(ctx context.Context, claims models.UserClaims, conv *models.Conversation) error {
+	if _, err := p.GetCitizen(ctx, claims, conv.CitizenID); err != nil {
+		return err
+	}
+	if claims.Role != "admin" {
+		if claims.UserID == "" || (conv.InitiatedByUserID != "" && conv.InitiatedByUserID != claims.UserID) {
+			return ErrForbidden
+		}
+		conv.InitiatedByUserID = claims.UserID
+	} else if conv.InitiatedByUserID == "" {
+		conv.InitiatedByUserID = claims.UserID
+	}
 	if conv.ID == "" {
 		conv.ID = uuid.NewString()
 	}
 	ansJSON, _ := json.Marshal(conv.CollectedAnswers)
-	return p.pool.QueryRow(ctx, `
+	err := p.pool.QueryRow(ctx, `
 		INSERT INTO conversations (id, citizen_id, initiated_by_user_id, active_scheme_slug, collected_answers, status)
-		VALUES ($1,$2,$3,$4,$5,$6)
+		SELECT $1, c.id, $3, $4, $5, $6
+		FROM citizens c
+		WHERE c.id = $2 AND ($7 = 'admin' OR c.managed_by_user_id = $8)
 		RETURNING created_at, updated_at
-	`, conv.ID, conv.CitizenID, conv.InitiatedByUserID, conv.ActiveSchemeSlug, ansJSON, conv.Status).Scan(&conv.CreatedAt, &conv.UpdatedAt)
+	`, conv.ID, conv.CitizenID, conv.InitiatedByUserID, conv.ActiveSchemeSlug, ansJSON, conv.Status, claims.Role, claims.UserID).Scan(&conv.CreatedAt, &conv.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	return err
 }
 
 func (p *PostgresStore) GetConversation(ctx context.Context, claims models.UserClaims, convID string) (*models.Conversation, error) {
@@ -425,35 +586,56 @@ func (p *PostgresStore) GetConversation(ctx context.Context, claims models.UserC
 	return &conv, nil
 }
 
-func (p *PostgresStore) UpdateConversation(ctx context.Context, conv *models.Conversation) error {
+func (p *PostgresStore) UpdateConversation(ctx context.Context, claims models.UserClaims, conv *models.Conversation) error {
 	ansJSON, _ := json.Marshal(conv.CollectedAnswers)
-	return p.pool.QueryRow(ctx, `
-		UPDATE conversations SET active_scheme_slug=$2, collected_answers=$3, status=$4, updated_at=NOW()
-		WHERE id=$1 RETURNING updated_at
-	`, conv.ID, conv.ActiveSchemeSlug, ansJSON, conv.Status).Scan(&conv.UpdatedAt)
+	err := p.pool.QueryRow(ctx, `
+		UPDATE conversations cv
+		SET active_scheme_slug=$2, collected_answers=$3, status=$4, updated_at=NOW()
+		FROM citizens c
+		WHERE cv.id=$1 AND cv.citizen_id = c.id
+		  AND ($5 = 'admin' OR c.managed_by_user_id = $6)
+		RETURNING cv.updated_at
+	`, conv.ID, conv.ActiveSchemeSlug, ansJSON, conv.Status, claims.Role, claims.UserID).Scan(&conv.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p.resolveScopedWriteErr(ctx, "conversations", conv.ID)
+	}
+	return err
 }
 
-func (p *PostgresStore) AppendTurn(ctx context.Context, turn *models.ConversationTurn) error {
+func (p *PostgresStore) AppendTurn(ctx context.Context, claims models.UserClaims, turn *models.ConversationTurn) error {
 	if turn.ID == "" {
 		turn.ID = uuid.NewString()
 	}
 	outJSON, _ := json.Marshal(turn.StructuredOutput)
-	return p.pool.QueryRow(ctx, `
+	err := p.pool.QueryRow(ctx, `
 		INSERT INTO conversation_turns (id, conversation_id, role, transcript, language, structured_output, retrieved_chunk_ids)
-		VALUES ($1,$2,$3,$4,$5,$6,$7)
+		SELECT $1, cv.id, $3, $4, $5, $6, $7
+		FROM conversations cv
+		JOIN citizens c ON c.id = cv.citizen_id
+		WHERE cv.id = $2 AND ($8 = 'admin' OR c.managed_by_user_id = $9)
 		RETURNING created_at
-	`, turn.ID, turn.ConversationID, turn.Role, turn.Transcript, turn.Language, outJSON, turn.RetrievedChunkIDs).Scan(&turn.CreatedAt)
+	`, turn.ID, turn.ConversationID, turn.Role, turn.Transcript, turn.Language, outJSON, turn.RetrievedChunkIDs, claims.Role, claims.UserID).Scan(&turn.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p.resolveScopedWriteErr(ctx, "conversations", turn.ConversationID)
+	}
+	return err
 }
 
-func (p *PostgresStore) ListTurns(ctx context.Context, convID string, limit int) ([]models.ConversationTurn, error) {
+func (p *PostgresStore) ListTurns(ctx context.Context, claims models.UserClaims, convID string, limit int) ([]models.ConversationTurn, error) {
+	if _, err := p.GetConversation(ctx, claims, convID); err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 20
 	}
 	rows, err := p.pool.Query(ctx, `
-		SELECT id, conversation_id, role, transcript, language, structured_output, retrieved_chunk_ids, created_at
-		FROM conversation_turns WHERE conversation_id = $1
-		ORDER BY created_at DESC LIMIT $2
-	`, convID, limit)
+		SELECT t.id, t.conversation_id, t.role, t.transcript, t.language, t.structured_output, t.retrieved_chunk_ids, t.created_at
+		FROM conversation_turns t
+		JOIN conversations cv ON cv.id = t.conversation_id
+		JOIN citizens c ON c.id = cv.citizen_id
+		WHERE t.conversation_id = $1 AND ($2 = 'admin' OR c.managed_by_user_id = $3)
+		ORDER BY t.created_at DESC LIMIT $4
+	`, convID, claims.Role, claims.UserID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -475,7 +657,18 @@ func (p *PostgresStore) ListTurns(ctx context.Context, convID string, limit int)
 	return out, rows.Err()
 }
 
-func (p *PostgresStore) CreateApplication(ctx context.Context, app *models.Application) error {
+func (p *PostgresStore) CreateApplication(ctx context.Context, claims models.UserClaims, app *models.Application) error {
+	if _, err := p.GetCitizen(ctx, claims, app.CitizenID); err != nil {
+		return err
+	}
+	if claims.Role != "admin" {
+		if claims.UserID == "" || (app.CreatedByUserID != "" && app.CreatedByUserID != claims.UserID) {
+			return ErrForbidden
+		}
+		app.CreatedByUserID = claims.UserID
+	} else if app.CreatedByUserID == "" {
+		app.CreatedByUserID = claims.UserID
+	}
 	if app.ID == "" {
 		app.ID = uuid.NewString()
 	}
@@ -483,20 +676,43 @@ func (p *PostgresStore) CreateApplication(ctx context.Context, app *models.Appli
 	provJSON, _ := json.Marshal(app.FieldProvenance)
 	missJSON, _ := json.Marshal(app.MissingRequiredFields)
 	riskJSON, _ := json.Marshal(app.RejectionRisks)
+	if app.PortalState == "" {
+		if app.Status == "ready" {
+			app.PortalState = "READY_TO_APPLY"
+		} else {
+			app.PortalState = "DRAFT"
+		}
+	}
+	evMap := app.SubmissionEvidence
+	if evMap == nil {
+		evMap = map[string]any{}
+	}
+	evJSON, _ := json.Marshal(evMap)
 	var convID *string
 	if app.ConversationID != "" {
 		convID = &app.ConversationID
 	}
-	return p.pool.QueryRow(ctx, `
+	err := p.pool.QueryRow(ctx, `
 		INSERT INTO applications (
 			id, citizen_id, scheme_id, conversation_id, created_by_user_id,
 			form_data, field_provenance, missing_required_fields, rejection_risks,
-			risk_level, status, tracking_ref, submitted_at
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+			risk_level, status, submission_mode, disclaimer, tracking_ref,
+			portal_state, external_ref, portal_name, submission_evidence,
+			status_verification_source, portal_submitted_at, portal_last_error, submitted_at
+		)
+		SELECT $1, c.id, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14,
+		       $15, $16, $17, $18, $19, $20, $21, $22
+		FROM citizens c
+		WHERE c.id = $2 AND ($23 = 'admin' OR c.managed_by_user_id = $24)
 		RETURNING created_at, updated_at
 	`, app.ID, app.CitizenID, app.SchemeID, convID, app.CreatedByUserID,
-		formJSON, provJSON, missJSON, riskJSON, app.RiskLevel, app.Status, app.TrackingRef, app.SubmittedAt,
+		formJSON, provJSON, missJSON, riskJSON, app.RiskLevel, app.Status, app.SubmissionMode, app.Disclaimer, app.TrackingRef,
+		app.PortalState, app.ExternalRef, app.PortalName, evJSON, app.StatusVerificationSource, app.PortalSubmittedAt, app.PortalLastError, app.SubmittedAt, claims.Role, claims.UserID,
 	).Scan(&app.CreatedAt, &app.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrForbidden
+	}
+	return err
 }
 
 func (p *PostgresStore) ListApplications(ctx context.Context, claims models.UserClaims, citizenID, status string) ([]models.Application, error) {
@@ -504,7 +720,11 @@ func (p *PostgresStore) ListApplications(ctx context.Context, claims models.User
 		SELECT a.id, a.citizen_id, a.scheme_id, s.slug, s.name_en, s.name_hi,
 		       COALESCE(a.conversation_id::text, ''), a.created_by_user_id,
 		       a.form_data, a.field_provenance, a.missing_required_fields, a.rejection_risks,
-		       a.risk_level, a.status, COALESCE(a.tracking_ref, ''), a.submitted_at, a.created_at, a.updated_at
+		       a.risk_level, a.status, COALESCE(a.submission_mode, ''), COALESCE(a.disclaimer, ''),
+		       COALESCE(a.tracking_ref, ''), COALESCE(a.portal_state, 'DRAFT'), COALESCE(a.external_ref, ''),
+		       COALESCE(a.portal_name, ''), COALESCE(a.submission_evidence, '{}'::jsonb),
+		       COALESCE(a.status_verification_source, ''), a.portal_submitted_at, COALESCE(a.portal_last_error, ''),
+		       a.submitted_at, a.created_at, a.updated_at
 		FROM applications a
 		JOIN schemes s ON s.id = a.scheme_id
 		JOIN citizens c ON c.id = a.citizen_id
@@ -534,7 +754,11 @@ func (p *PostgresStore) GetApplication(ctx context.Context, claims models.UserCl
 		SELECT a.id, a.citizen_id, a.scheme_id, s.slug, s.name_en, s.name_hi,
 		       COALESCE(a.conversation_id::text, ''), a.created_by_user_id,
 		       a.form_data, a.field_provenance, a.missing_required_fields, a.rejection_risks,
-		       a.risk_level, a.status, COALESCE(a.tracking_ref, ''), a.submitted_at, a.created_at, a.updated_at
+		       a.risk_level, a.status, COALESCE(a.submission_mode, ''), COALESCE(a.disclaimer, ''),
+		       COALESCE(a.tracking_ref, ''), COALESCE(a.portal_state, 'DRAFT'), COALESCE(a.external_ref, ''),
+		       COALESCE(a.portal_name, ''), COALESCE(a.submission_evidence, '{}'::jsonb),
+		       COALESCE(a.status_verification_source, ''), a.portal_submitted_at, COALESCE(a.portal_last_error, ''),
+		       a.submitted_at, a.created_at, a.updated_at
 		FROM applications a
 		JOIN schemes s ON s.id = a.scheme_id
 		WHERE a.id = $1
@@ -552,19 +776,61 @@ func (p *PostgresStore) GetApplication(ctx context.Context, claims models.UserCl
 	return &a, nil
 }
 
-func (p *PostgresStore) UpdateApplication(ctx context.Context, app *models.Application) error {
+func (p *PostgresStore) UpdateApplication(ctx context.Context, claims models.UserClaims, app *models.Application) error {
 	formJSON, _ := json.Marshal(app.FormData)
 	provJSON, _ := json.Marshal(app.FieldProvenance)
 	missJSON, _ := json.Marshal(app.MissingRequiredFields)
 	riskJSON, _ := json.Marshal(app.RejectionRisks)
-	return p.pool.QueryRow(ctx, `
-		UPDATE applications
+	evMap := app.SubmissionEvidence
+	if evMap == nil {
+		evMap = map[string]any{}
+	}
+	evJSON, _ := json.Marshal(evMap)
+	if app.PortalState == "" {
+		if app.Status == "ready" {
+			app.PortalState = "READY_TO_APPLY"
+		} else {
+			app.PortalState = "DRAFT"
+		}
+	}
+	err := p.pool.QueryRow(ctx, `
+		UPDATE applications a
 		SET form_data=$2, field_provenance=$3, missing_required_fields=$4,
-		    rejection_risks=$5, risk_level=$6, status=$7, tracking_ref=$8,
-		    submitted_at=$9, updated_at=NOW()
-		WHERE id=$1
-		RETURNING updated_at
-	`, app.ID, formJSON, provJSON, missJSON, riskJSON, app.RiskLevel, app.Status, app.TrackingRef, app.SubmittedAt).Scan(&app.UpdatedAt)
+		    rejection_risks=$5, risk_level=$6, status=$7, submission_mode=$8, disclaimer=$9,
+		    tracking_ref=$10, portal_state=$11, external_ref=$12, portal_name=$13,
+		    submission_evidence=$14, status_verification_source=$15, portal_submitted_at=$16,
+		    portal_last_error=$17, submitted_at=$18, updated_at=NOW()
+		FROM citizens c
+		WHERE a.id=$1 AND a.citizen_id = c.id
+		  AND ($19 = 'admin' OR c.managed_by_user_id = $20)
+		RETURNING a.updated_at
+	`, app.ID, formJSON, provJSON, missJSON, riskJSON, app.RiskLevel, app.Status, app.SubmissionMode, app.Disclaimer,
+		app.TrackingRef, app.PortalState, app.ExternalRef, app.PortalName, evJSON, app.StatusVerificationSource,
+		app.PortalSubmittedAt, app.PortalLastError, app.SubmittedAt, claims.Role, claims.UserID).Scan(&app.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return p.resolveScopedWriteErr(ctx, "applications", app.ID)
+	}
+	return err
+}
+
+func (p *PostgresStore) resolveScopedWriteErr(ctx context.Context, table, id string) error {
+	allowedTables := map[string]bool{
+		"citizen_documents": true,
+		"conversations":     true,
+		"applications":      true,
+	}
+	if !allowedTables[table] {
+		return ErrForbidden
+	}
+	var exists bool
+	err := p.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM `+table+` WHERE id = $1)`, id).Scan(&exists)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return ErrForbidden
+	}
+	return ErrNotFound
 }
 
 type rowScanner interface {
@@ -616,10 +882,12 @@ func scanDocument(r rowScanner) (models.CitizenDocument, error) {
 
 func scanApplication(r rowScanner) (models.Application, error) {
 	var a models.Application
-	var formB, provB, missB, riskB []byte
+	var formB, provB, missB, riskB, evB []byte
 	err := r.Scan(&a.ID, &a.CitizenID, &a.SchemeID, &a.SchemeSlug, &a.SchemeNameEn, &a.SchemeNameHi,
 		&a.ConversationID, &a.CreatedByUserID, &formB, &provB, &missB, &riskB,
-		&a.RiskLevel, &a.Status, &a.TrackingRef, &a.SubmittedAt, &a.CreatedAt, &a.UpdatedAt)
+		&a.RiskLevel, &a.Status, &a.SubmissionMode, &a.Disclaimer, &a.TrackingRef,
+		&a.PortalState, &a.ExternalRef, &a.PortalName, &evB, &a.StatusVerificationSource,
+		&a.PortalSubmittedAt, &a.PortalLastError, &a.SubmittedAt, &a.CreatedAt, &a.UpdatedAt)
 	if err != nil {
 		return a, err
 	}
@@ -627,6 +895,9 @@ func scanApplication(r rowScanner) (models.Application, error) {
 	_ = json.Unmarshal(provB, &a.FieldProvenance)
 	_ = json.Unmarshal(missB, &a.MissingRequiredFields)
 	_ = json.Unmarshal(riskB, &a.RejectionRisks)
+	if len(evB) > 0 {
+		_ = json.Unmarshal(evB, &a.SubmissionEvidence)
+	}
 	return a, nil
 }
 

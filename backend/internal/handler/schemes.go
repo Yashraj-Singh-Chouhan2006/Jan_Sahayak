@@ -68,11 +68,17 @@ func (h *SchemeHandler) SearchRAG(w http.ResponseWriter, r *http.Request) {
 
 	var citizen *models.Citizen
 	if cid := r.URL.Query().Get("citizen_id"); cid != "" {
-		if claims, ok := middleware.ClaimsFromContext(r.Context()); ok {
-			if cs, err := h.Store.GetCitizen(r.Context(), claims, cid); err == nil {
-				citizen = &cs.Citizen
-			}
+		claims, ok := middleware.ClaimsFromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+			return
 		}
+		cs, err := h.Store.GetCitizen(r.Context(), claims, cid)
+		if err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+		citizen = &cs.Citizen
 	}
 
 	chunks, err := h.Retriever.RetrieveContext(r.Context(), citizen, query, r.URL.Query().Get("scheme"), limit)

@@ -253,55 +253,90 @@ func (m *MemoryStore) SearchSchemeChunks(_ context.Context, queryText string, qu
 		return nil, nil
 	}
 
-	// Sort top lexical candidates and compute final Hybrid Score (BM25 + Cosine Vector + State match).
+	// Score broader candidate pool via calibrated saturated BM25 + Cosine Vector + RRF + State affinity.
 	type cand struct {
-		key  chunkKey
-		bm25 float64
+		key    chunkKey
+		bm25   float64
+		vecSim float64
+		hybrid float64
 	}
 	cands := make([]cand, 0, len(bm25Scores))
-	maxBM25 := 0.0
 	for k, sc := range bm25Scores {
-		if sc > maxBM25 {
-			maxBM25 = sc
-		}
 		cands = append(cands, cand{key: k, bm25: sc})
 	}
 	sort.Slice(cands, func(i, j int) bool { return cands[i].bm25 > cands[j].bm25 })
-	if len(cands) > 80 {
-		cands = cands[:80]
+	if len(cands) > 250 {
+		cands = cands[:250]
 	}
 
-	var results []models.SchemeChunk
-	for _, c := range cands {
+	// Assign BM25 ranks and compute dense vector similarity for RRF fusion.
+	vecOrder := make([]int, len(cands))
+	for i := range cands {
+		entries := m.chunksBySlug[cands[i].key.slug]
+		cands[i].vecSim = cosineSimilarity(queryVec, entries[cands[i].key.pos].chunk.Embedding)
+		vecOrder[i] = i
+	}
+	sort.Slice(vecOrder, func(a, b int) bool {
+		return cands[vecOrder[a]].vecSim > cands[vecOrder[b]].vecSim
+	})
+	vecRank := make([]int, len(cands))
+	for rankIdx, origIdx := range vecOrder {
+		vecRank[origIdx] = rankIdx + 1
+	}
+
+	for i := range cands {
+		c := &cands[i]
 		entries := m.chunksBySlug[c.key.slug]
 		e := entries[c.key.pos]
 		sc := m.schemes[c.key.slug]
 
-		normBM25 := 0.0
-		if maxBM25 > 0 {
-			normBM25 = c.bm25 / maxBM25
+		// Smooth length-independent saturation prevents 1-word accidental hits ("bhopal") from hitting 1.0.
+		satBM25 := c.bm25 / (c.bm25 + 8.0)
+		rrf := (1.0/float64(30+i+1) + 1.0/float64(30+vecRank[i])) * 15.5
+		if rrf > 1.0 {
+			rrf = 1.0
 		}
 		cov := float64(matchedTermsCount[c.key]) / float64(len(qTokens))
-		vecSim := cosineSimilarity(queryVec, e.chunk.Embedding)
-
-		// Reward chunks whose scheme title or tags explicitly match user query tokens.
 		titleTagCov := tokenCoverage(qTokens, sc.NameEn+" "+sc.Slug+" "+sc.Category)
-		hybrid := (0.35 * normBM25) + (0.25 * cov) + (0.25 * titleTagCov) + (0.15 * vecSim)
+
+		hybrid := (0.30 * rrf) + (0.28 * satBM25) + (0.24 * titleTagCov) + (0.10 * cov) + (0.08 * c.vecSim)
 		if st != "" && st != "ALL" && sc.StateCode == st {
-			hybrid += 0.05
+			hybrid += 0.04
 		}
 		if hybrid > 1.0 {
 			hybrid = 1.0
 		}
-
-		cp := e.chunk
-		cp.Similarity = hybrid
-		results = append(results, cp)
+		c.hybrid = hybrid
+		_ = e
 	}
 
-	sort.Slice(results, func(i, j int) bool { return results[i].Similarity > results[j].Similarity })
-	if len(results) > limit {
-		results = results[:limit]
+	sort.Slice(cands, func(i, j int) bool { return cands[i].hybrid > cands[j].hybrid })
+
+	// Per-scheme diversity cap prevents 1 scheme from flooding all top-K slots in open search.
+	maxPerScheme := 2
+	if limit < 4 {
+		maxPerScheme = 1
+	}
+	schemeCounts := make(map[string]int, limit)
+	var results []models.SchemeChunk
+	var overflow []models.SchemeChunk
+
+	for _, c := range cands {
+		e := m.chunksBySlug[c.key.slug][c.key.pos]
+		cp := e.chunk
+		cp.Similarity = c.hybrid
+		if schemeCounts[c.key.slug] < maxPerScheme {
+			schemeCounts[c.key.slug]++
+			results = append(results, cp)
+			if len(results) >= limit {
+				break
+			}
+		} else {
+			overflow = append(overflow, cp)
+		}
+	}
+	for i := 0; len(results) < limit && i < len(overflow); i++ {
+		results = append(results, overflow[i])
 	}
 	return results, nil
 }
@@ -310,6 +345,17 @@ func extractLexicalTokens(text string) []string {
 	matches := bm25TokenRe.FindAllString(strings.ToLower(text), -1)
 	out := make([]string, 0, len(matches))
 	for _, tok := range matches {
+		if strings.Contains(tok, "-") {
+			if !isStopWord(tok) {
+				out = append(out, tok)
+			}
+			for _, sub := range strings.Split(tok, "-") {
+				if len(sub) >= 2 && !isStopWord(sub) {
+					out = append(out, sub)
+				}
+			}
+			continue
+		}
 		if isStopWord(tok) {
 			continue
 		}
@@ -361,7 +407,15 @@ func isStopWord(t string) bool {
 	}
 }
 
-func (m *MemoryStore) CreateCitizen(_ context.Context, citizen *models.Citizen) error {
+func (m *MemoryStore) CreateCitizen(_ context.Context, claims models.UserClaims, citizen *models.Citizen) error {
+	if claims.Role != "admin" {
+		if claims.UserID == "" || (citizen.ManagedByUserID != "" && citizen.ManagedByUserID != claims.UserID) {
+			return ErrForbidden
+		}
+		citizen.ManagedByUserID = claims.UserID
+	} else if citizen.ManagedByUserID == "" {
+		citizen.ManagedByUserID = claims.UserID
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if citizen.ID == "" {
@@ -412,6 +466,22 @@ func (m *MemoryStore) GetCitizen(_ context.Context, claims models.UserClaims, ci
 	return &summary, nil
 }
 
+func (m *MemoryStore) GetCitizenByPhone(_ context.Context, phone string) (*models.CitizenSummary, error) {
+	p := strings.TrimSpace(phone)
+	if p == "" {
+		return nil, ErrNotFound
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for _, c := range m.citizens {
+		if c.Phone == p {
+			summary := m.buildCitizenSummaryLocked(c)
+			return &summary, nil
+		}
+	}
+	return nil, ErrNotFound
+}
+
 func (m *MemoryStore) UpdateCitizen(_ context.Context, claims models.UserClaims, citizen *models.Citizen) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -423,14 +493,56 @@ func (m *MemoryStore) UpdateCitizen(_ context.Context, claims models.UserClaims,
 	if !canAccessCitizen(claims, existing) {
 		return ErrForbidden
 	}
+	if claims.Role != "admin" {
+		citizen.ManagedByUserID = existing.ManagedByUserID
+	}
 	citizen.UpdatedAt = time.Now().UTC()
 	m.citizens[citizen.ID] = cloneCitizen(*citizen)
 	return nil
 }
 
-func (m *MemoryStore) CreateDocument(_ context.Context, doc *models.CitizenDocument) error {
+func (m *MemoryStore) DeleteCitizen(_ context.Context, claims models.UserClaims, citizenID string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	existing, ok := m.citizens[citizenID]
+	if !ok {
+		return ErrNotFound
+	}
+	if !canAccessCitizen(claims, existing) {
+		return ErrForbidden
+	}
+	delete(m.citizens, citizenID)
+
+	for docID, d := range m.documents {
+		if d.CitizenID == citizenID {
+			delete(m.documents, docID)
+		}
+	}
+	for convID, cv := range m.conversations {
+		if cv.CitizenID == citizenID {
+			delete(m.conversations, convID)
+			delete(m.turns, convID)
+		}
+	}
+	for appID, app := range m.applications {
+		if app.CitizenID == citizenID {
+			delete(m.applications, appID)
+		}
+	}
+	return nil
+}
+
+func (m *MemoryStore) CreateDocument(_ context.Context, claims models.UserClaims, doc *models.CitizenDocument) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	c, ok := m.citizens[doc.CitizenID]
+	if !ok {
+		return ErrNotFound
+	}
+	if !canAccessCitizen(claims, c) {
+		return ErrForbidden
+	}
 	if doc.ID == "" {
 		doc.ID = uuid.NewString()
 	}
@@ -478,12 +590,18 @@ func (m *MemoryStore) GetDocument(_ context.Context, claims models.UserClaims, d
 	return &cp, nil
 }
 
-func (m *MemoryStore) UpdateDocument(_ context.Context, doc *models.CitizenDocument) error {
+func (m *MemoryStore) UpdateDocument(_ context.Context, claims models.UserClaims, doc *models.CitizenDocument) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.documents[doc.ID]; !ok {
+	existing, ok := m.documents[doc.ID]
+	if !ok {
 		return ErrNotFound
 	}
+	c, ok := m.citizens[existing.CitizenID]
+	if !ok || !canAccessCitizen(claims, c) {
+		return ErrForbidden
+	}
+	doc.CitizenID = existing.CitizenID
 	doc.UpdatedAt = time.Now().UTC()
 	m.documents[doc.ID] = *doc
 	return nil
@@ -504,9 +622,24 @@ func (m *MemoryStore) DeleteDocument(_ context.Context, claims models.UserClaims
 	return nil
 }
 
-func (m *MemoryStore) CreateConversation(_ context.Context, conv *models.Conversation) error {
+func (m *MemoryStore) CreateConversation(_ context.Context, claims models.UserClaims, conv *models.Conversation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	c, ok := m.citizens[conv.CitizenID]
+	if !ok {
+		return ErrNotFound
+	}
+	if !canAccessCitizen(claims, c) {
+		return ErrForbidden
+	}
+	if claims.Role != "admin" {
+		if claims.UserID == "" || (conv.InitiatedByUserID != "" && conv.InitiatedByUserID != claims.UserID) {
+			return ErrForbidden
+		}
+		conv.InitiatedByUserID = claims.UserID
+	} else if conv.InitiatedByUserID == "" {
+		conv.InitiatedByUserID = claims.UserID
+	}
 	if conv.ID == "" {
 		conv.ID = uuid.NewString()
 	}
@@ -536,20 +669,35 @@ func (m *MemoryStore) GetConversation(_ context.Context, claims models.UserClaim
 	return &cp, nil
 }
 
-func (m *MemoryStore) UpdateConversation(_ context.Context, conv *models.Conversation) error {
+func (m *MemoryStore) UpdateConversation(_ context.Context, claims models.UserClaims, conv *models.Conversation) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.conversations[conv.ID]; !ok {
+	existing, ok := m.conversations[conv.ID]
+	if !ok {
 		return ErrNotFound
 	}
+	c, ok := m.citizens[existing.CitizenID]
+	if !ok || !canAccessCitizen(claims, c) {
+		return ErrForbidden
+	}
+	conv.CitizenID = existing.CitizenID
+	conv.InitiatedByUserID = existing.InitiatedByUserID
 	conv.UpdatedAt = time.Now().UTC()
 	m.conversations[conv.ID] = *conv
 	return nil
 }
 
-func (m *MemoryStore) AppendTurn(_ context.Context, turn *models.ConversationTurn) error {
+func (m *MemoryStore) AppendTurn(_ context.Context, claims models.UserClaims, turn *models.ConversationTurn) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	conv, ok := m.conversations[turn.ConversationID]
+	if !ok {
+		return ErrNotFound
+	}
+	c, ok := m.citizens[conv.CitizenID]
+	if !ok || !canAccessCitizen(claims, c) {
+		return ErrForbidden
+	}
 	if turn.ID == "" {
 		turn.ID = uuid.NewString()
 	}
@@ -560,9 +708,17 @@ func (m *MemoryStore) AppendTurn(_ context.Context, turn *models.ConversationTur
 	return nil
 }
 
-func (m *MemoryStore) ListTurns(_ context.Context, convID string, limit int) ([]models.ConversationTurn, error) {
+func (m *MemoryStore) ListTurns(_ context.Context, claims models.UserClaims, convID string, limit int) ([]models.ConversationTurn, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	conv, ok := m.conversations[convID]
+	if !ok {
+		return nil, ErrNotFound
+	}
+	c, ok := m.citizens[conv.CitizenID]
+	if !ok || !canAccessCitizen(claims, c) {
+		return nil, ErrForbidden
+	}
 	list := m.turns[convID]
 	if limit > 0 && len(list) > limit {
 		list = list[len(list)-limit:]
@@ -572,11 +728,33 @@ func (m *MemoryStore) ListTurns(_ context.Context, convID string, limit int) ([]
 	return out, nil
 }
 
-func (m *MemoryStore) CreateApplication(_ context.Context, app *models.Application) error {
+func (m *MemoryStore) CreateApplication(_ context.Context, claims models.UserClaims, app *models.Application) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	c, ok := m.citizens[app.CitizenID]
+	if !ok {
+		return ErrNotFound
+	}
+	if !canAccessCitizen(claims, c) {
+		return ErrForbidden
+	}
+	if claims.Role != "admin" {
+		if claims.UserID == "" || (app.CreatedByUserID != "" && app.CreatedByUserID != claims.UserID) {
+			return ErrForbidden
+		}
+		app.CreatedByUserID = claims.UserID
+	} else if app.CreatedByUserID == "" {
+		app.CreatedByUserID = claims.UserID
+	}
 	if app.ID == "" {
 		app.ID = uuid.NewString()
+	}
+	if app.PortalState == "" {
+		if app.Status == "ready" {
+			app.PortalState = "READY_TO_APPLY"
+		} else {
+			app.PortalState = "DRAFT"
+		}
 	}
 	now := time.Now().UTC()
 	app.CreatedAt = now
@@ -622,12 +800,19 @@ func (m *MemoryStore) GetApplication(_ context.Context, claims models.UserClaims
 	return &cp, nil
 }
 
-func (m *MemoryStore) UpdateApplication(_ context.Context, app *models.Application) error {
+func (m *MemoryStore) UpdateApplication(_ context.Context, claims models.UserClaims, app *models.Application) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if _, ok := m.applications[app.ID]; !ok {
+	existing, ok := m.applications[app.ID]
+	if !ok {
 		return ErrNotFound
 	}
+	c, ok := m.citizens[existing.CitizenID]
+	if !ok || !canAccessCitizen(claims, c) {
+		return ErrForbidden
+	}
+	app.CitizenID = existing.CitizenID
+	app.CreatedByUserID = existing.CreatedByUserID
 	app.UpdatedAt = time.Now().UTC()
 	m.applications[app.ID] = *app
 	return nil

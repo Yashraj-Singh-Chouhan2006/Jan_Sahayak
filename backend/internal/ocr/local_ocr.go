@@ -25,6 +25,7 @@ var (
 	khasraRegex     = regexp.MustCompile(`(?i)(?:khasra|survey|plot)\s*(?:no|number)?\s*[:\-]?\s*([0-9]+(?:/[0-9]+)?)`)
 	incomeRegex     = regexp.MustCompile(`(?i)(?:annual\s*income|income|aay)\s*[:\-]?\s*(?:rs\.?|inr|₹)?\s*([0-9,]{4,9})`)
 	nameRegex       = regexp.MustCompile(`(?im)^(?:name|full\s*name|applicant\s*name|holder\s*name)\s*[:\-]\s*([A-Za-z .]{3,50})$`)
+	bankNameRegex   = regexp.MustCompile(`(?im)^(?:bank\s*name|bank)\s*[:\-]\s*([A-Za-z0-9 &.,-]{3,60})$`)
 	pdfLiteralRegex = regexp.MustCompile(`\(([^()\\]{2,120})\)`)
 )
 
@@ -64,7 +65,16 @@ func ParseOCRTextFields(rawText, filename, docTypeHint string) (detectedType str
 	cleanText := MaskAadhaarString(rawText)
 	lowAll := strings.ToLower(filename + "\n" + docTypeHint + "\n" + cleanText)
 
+	hintAliases := map[string]string{
+		"caste": "caste_certificate", "income": "income_certificate", "ration": "ration_card",
+		"samagra": "samagra_id", "passbook": "bank_passbook", "land": "land_record",
+		"domicile": "domicile_certificate", "marksheet10": "marksheet_10",
+		"marksheet12": "marksheet_12", "birth": "birth_certificate",
+	}
 	detectedType = strings.TrimSpace(strings.ToLower(docTypeHint))
+	if mapped, ok := hintAliases[detectedType]; ok {
+		detectedType = mapped
+	}
 	if detectedType == "" || detectedType == "auto" {
 		switch {
 		case strings.Contains(lowAll, "samagra") || strings.Contains(lowAll, "sssm"):
@@ -85,6 +95,12 @@ func ParseOCRTextFields(rawText, filename, docTypeHint string) (detectedType str
 			detectedType = "pan"
 		case strings.Contains(lowAll, "domicile") || strings.Contains(lowAll, "niwas"):
 			detectedType = "domicile_certificate"
+		case strings.Contains(lowAll, "12th") || strings.Contains(lowAll, "class xii") || strings.Contains(lowAll, "senior secondary"):
+			detectedType = "marksheet_12"
+		case strings.Contains(lowAll, "10th") || strings.Contains(lowAll, "class x") || strings.Contains(lowAll, "high school") || strings.Contains(lowAll, "marksheet"):
+			detectedType = "marksheet_10"
+		case strings.Contains(lowAll, "birth certificate") || strings.Contains(lowAll, "janam"):
+			detectedType = "birth_certificate"
 		default:
 			detectedType = "other"
 		}
@@ -102,9 +118,27 @@ func ParseOCRTextFields(rawText, filename, docTypeHint string) (detectedType str
 		fields["pan_number"] = m[1]
 		conf["pan_number"] = 0.96
 	}
+	if m := bankNameRegex.FindStringSubmatch(cleanText); len(m) == 2 {
+		fields["bank_name"] = strings.TrimSpace(m[1])
+		conf["bank_name"] = 0.92
+	}
 	if m := ifscAnyRegex.FindStringSubmatch(strings.ToUpper(cleanText)); len(m) == 2 {
-		fields["ifsc_code"] = m[1]
+		ifsc := m[1]
+		fields["ifsc_code"] = ifsc
 		conf["ifsc_code"] = 0.96
+		if _, hasBank := fields["bank_name"]; !hasBank {
+			if bank := inferBankFromIFSCOrText(ifsc, lowAll); bank != "" {
+				fields["bank_name"] = bank
+				conf["bank_name"] = 0.93
+			}
+		}
+	} else if detectedType == "bank_passbook" {
+		if _, hasBank := fields["bank_name"]; !hasBank {
+			if bank := inferBankFromIFSCOrText("", lowAll); bank != "" {
+				fields["bank_name"] = bank
+				conf["bank_name"] = 0.90
+			}
+		}
 	}
 	if m := accountRegex.FindStringSubmatch(cleanText); len(m) == 2 {
 		fields["account_number"] = m[1]
@@ -146,6 +180,19 @@ func ParseOCRTextFields(rawText, filename, docTypeHint string) (detectedType str
 	} else if strings.Contains(lowAll, "male") {
 		fields["gender"] = "Male"
 		conf["gender"] = 0.90
+	}
+
+	if detectedType == "marksheet_10" || detectedType == "marksheet_12" {
+		pctRe := regexp.MustCompile(`(?i)(\d{2,3}(?:\.\d{1,2})?)\s*%`)
+		if m := pctRe.FindStringSubmatch(cleanText); len(m) == 2 {
+			if detectedType == "marksheet_10" {
+				fields["marks_10_pct"] = m[1]
+				conf["marks_10_pct"] = 0.91
+			} else {
+				fields["marks_12_pct"] = m[1]
+				conf["marks_12_pct"] = 0.91
+			}
+		}
 	}
 
 	preview := strings.TrimSpace(cleanText)
@@ -262,4 +309,38 @@ func normalizeDate(raw string) string {
 		return fmt.Sprintf("%s-%s-%s", parts[2], parts[1], parts[0])
 	}
 	return raw
+}
+
+func inferBankFromIFSCOrText(ifsc, lowAll string) string {
+	if len(ifsc) >= 4 {
+		ifscBanks := map[string]string{
+			"SBIN": "State Bank of India",
+			"PUNB": "Punjab National Bank",
+			"HDFC": "HDFC Bank",
+			"ICIC": "ICICI Bank",
+			"BARB": "Bank of Baroda",
+			"CNRB": "Canara Bank",
+			"UBIN": "Union Bank of India",
+			"BKID": "Bank of India",
+			"MAHB": "Bank of Maharashtra",
+			"IDIB": "Indian Bank",
+		}
+		if b, ok := ifscBanks[ifsc[:4]]; ok {
+			return b
+		}
+	}
+	switch {
+	case strings.Contains(lowAll, "state bank of india") || strings.Contains(lowAll, "sbi"):
+		return "State Bank of India"
+	case strings.Contains(lowAll, "punjab national"):
+		return "Punjab National Bank"
+	case strings.Contains(lowAll, "bank of baroda"):
+		return "Bank of Baroda"
+	case strings.Contains(lowAll, "hdfc"):
+		return "HDFC Bank"
+	case strings.Contains(lowAll, "icici"):
+		return "ICICI Bank"
+	default:
+		return ""
+	}
 }

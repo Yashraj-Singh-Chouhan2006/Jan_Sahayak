@@ -74,7 +74,19 @@ func BuildApplicationDraft(
 		if existingApp.Status != "submitted" {
 			existingApp.Status = status
 		}
+		if existingApp.PortalState == "" || existingApp.PortalState == "DRAFT" || existingApp.PortalState == "READY_TO_APPLY" {
+			if status == "ready" {
+				existingApp.PortalState = "READY_TO_APPLY"
+			} else {
+				existingApp.PortalState = "DRAFT"
+			}
+		}
 		return existingApp
+	}
+
+	portalState := "READY_TO_APPLY"
+	if status == "draft" {
+		portalState = "DRAFT"
 	}
 
 	return &models.Application{
@@ -91,6 +103,7 @@ func BuildApplicationDraft(
 		RejectionRisks:        risks,
 		RiskLevel:             riskLevel,
 		Status:                status,
+		PortalState:           portalState,
 	}
 }
 
@@ -114,6 +127,13 @@ func RecomputeApplicationRisks(citizen *models.Citizen, docs []models.CitizenDoc
 			app.Status = "ready"
 		} else {
 			app.Status = "draft"
+		}
+	}
+	if app.PortalState == "" || app.PortalState == "DRAFT" || app.PortalState == "READY_TO_APPLY" {
+		if app.Status == "ready" || app.Status == "submitted" {
+			app.PortalState = "READY_TO_APPLY"
+		} else {
+			app.PortalState = "DRAFT"
 		}
 	}
 }

@@ -27,28 +27,30 @@ type Store interface {
 	GetSchemeBySlug(ctx context.Context, slug string) (*models.Scheme, error)
 	SearchSchemeChunks(ctx context.Context, queryText string, queryVec []float32, stateCode, schemeSlug string, limit int) ([]models.SchemeChunk, error)
 
-	// Citizens & Document Vault
-	CreateCitizen(ctx context.Context, citizen *models.Citizen) error
+	// Citizens & Document Vault (all tenant reads and mutations require UserClaims)
+	CreateCitizen(ctx context.Context, claims models.UserClaims, citizen *models.Citizen) error
 	ListCitizens(ctx context.Context, claims models.UserClaims) ([]models.CitizenSummary, error)
 	GetCitizen(ctx context.Context, claims models.UserClaims, citizenID string) (*models.CitizenSummary, error)
+	GetCitizenByPhone(ctx context.Context, phone string) (*models.CitizenSummary, error)
 	UpdateCitizen(ctx context.Context, claims models.UserClaims, citizen *models.Citizen) error
+	DeleteCitizen(ctx context.Context, claims models.UserClaims, citizenID string) error
 
-	CreateDocument(ctx context.Context, doc *models.CitizenDocument) error
+	CreateDocument(ctx context.Context, claims models.UserClaims, doc *models.CitizenDocument) error
 	ListDocumentsByCitizen(ctx context.Context, claims models.UserClaims, citizenID string) ([]models.CitizenDocument, error)
 	GetDocument(ctx context.Context, claims models.UserClaims, docID string) (*models.CitizenDocument, error)
-	UpdateDocument(ctx context.Context, doc *models.CitizenDocument) error
+	UpdateDocument(ctx context.Context, claims models.UserClaims, doc *models.CitizenDocument) error
 	DeleteDocument(ctx context.Context, claims models.UserClaims, docID string) error
 
 	// Conversations
-	CreateConversation(ctx context.Context, conv *models.Conversation) error
+	CreateConversation(ctx context.Context, claims models.UserClaims, conv *models.Conversation) error
 	GetConversation(ctx context.Context, claims models.UserClaims, convID string) (*models.Conversation, error)
-	UpdateConversation(ctx context.Context, conv *models.Conversation) error
-	AppendTurn(ctx context.Context, turn *models.ConversationTurn) error
-	ListTurns(ctx context.Context, convID string, limit int) ([]models.ConversationTurn, error)
+	UpdateConversation(ctx context.Context, claims models.UserClaims, conv *models.Conversation) error
+	AppendTurn(ctx context.Context, claims models.UserClaims, turn *models.ConversationTurn) error
+	ListTurns(ctx context.Context, claims models.UserClaims, convID string, limit int) ([]models.ConversationTurn, error)
 
 	// Applications
-	CreateApplication(ctx context.Context, app *models.Application) error
+	CreateApplication(ctx context.Context, claims models.UserClaims, app *models.Application) error
 	ListApplications(ctx context.Context, claims models.UserClaims, citizenID, status string) ([]models.Application, error)
 	GetApplication(ctx context.Context, claims models.UserClaims, appID string) (*models.Application, error)
-	UpdateApplication(ctx context.Context, app *models.Application) error
+	UpdateApplication(ctx context.Context, claims models.UserClaims, app *models.Application) error
 }

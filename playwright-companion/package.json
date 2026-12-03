@@ -1,0 +1,14 @@
+{
+  "name": "jansahayak-playwright-companion",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "User-controlled Playwright browser assistant for JanSahayak (never bypasses CAPTCHA/OTP/Aadhaar/Consent; stores zero cookies or credentials).",
+  "scripts": {
+    "assist": "node src/pmkisanRunner.mjs",
+    "test": "node --test test/pmkisanFlow.test.mjs"
+  },
+  "dependencies": {
+    "playwright-core": "^1.50.0"
+  }
+}
