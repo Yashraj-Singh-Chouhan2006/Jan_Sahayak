@@ -62,11 +62,19 @@ func (h *ApplicationHandler) Autofill(w http.ResponseWriter, r *http.Request) {
 
 	var conv *models.Conversation
 	if req.ConversationID != "" {
-		conv, _ = h.Store.GetConversation(r.Context(), claims, req.ConversationID)
+		conv, err = h.Store.GetConversation(r.Context(), claims, req.ConversationID)
+		if err != nil {
+			handleStoreErr(w, err)
+			return
+		}
+		if conv.CitizenID != req.CitizenID {
+			writeError(w, http.StatusForbidden, "FORBIDDEN", "Conversation does not belong to citizen", "")
+			return
+		}
 	}
 
 	draft := agent.BuildApplicationDraft(&citizenSummary.Citizen, docs, scheme, conv, req.ExtraAnswers, claims.UserID, nil)
-	if err := h.Store.CreateApplication(r.Context(), draft); err != nil {
+	if err := h.Store.CreateApplication(r.Context(), claims, draft); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
@@ -157,7 +165,11 @@ func (h *ApplicationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, err)
 		return
 	}
-	docs, _ := h.Store.ListDocumentsByCitizen(r.Context(), claims, app.CitizenID)
+	docs, err := h.Store.ListDocumentsByCitizen(r.Context(), claims, app.CitizenID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
 	scheme, err := h.Store.GetSchemeBySlug(r.Context(), app.SchemeSlug)
 	if err != nil {
 		handleStoreErr(w, err)
@@ -165,7 +177,7 @@ func (h *ApplicationHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	agent.RecomputeApplicationRisks(&citizenSummary.Citizen, docs, scheme, app)
-	if err := h.Store.UpdateApplication(r.Context(), app); err != nil {
+	if err := h.Store.UpdateApplication(r.Context(), claims, app); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
@@ -196,7 +208,10 @@ func (h *ApplicationHandler) Submit(w http.ResponseWriter, r *http.Request) {
 
 	var req submitReq
 	if r.ContentLength > 0 {
-		_ = decodeJSON(r, &req)
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload", err.Error())
+			return
+		}
 	}
 
 	if len(app.MissingRequiredFields) > 0 {
@@ -214,10 +229,15 @@ func (h *ApplicationHandler) Submit(w http.ResponseWriter, r *http.Request) {
 
 	now := time.Now().UTC()
 	app.Status = "submitted"
+	app.SubmissionMode = "local_packet_prepared"
+	app.Disclaimer = "Locally prepared application packet ONLY — NOT submitted to any official government portal. File on the scheme's official portal using this verified PDF packet or Browser-Assisted Workflow."
 	app.SubmittedAt = &now
 	app.TrackingRef = agent.GenerateTrackingRef(app.SchemeSlug, app.ID)
+	if app.PortalState == "" || app.PortalState == "DRAFT" {
+		app.PortalState = "READY_TO_APPLY"
+	}
 
-	if err := h.Store.UpdateApplication(r.Context(), app); err != nil {
+	if err := h.Store.UpdateApplication(r.Context(), claims, app); err != nil {
 		handleStoreErr(w, err)
 		return
 	}

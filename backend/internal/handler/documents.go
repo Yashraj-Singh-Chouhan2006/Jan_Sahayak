@@ -1,15 +1,19 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime"
 	"net/http"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/gemini"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/middleware"
@@ -22,6 +26,8 @@ import (
 )
 
 const maxDocumentSizeBytes = 10 << 20 // 10 MB
+
+var errUnsupportedFileType = errors.New("unsupported or mismatched file signature")
 
 // DocumentHandler manages Document Vault uploads, OCR extraction, and user verification.
 type DocumentHandler struct {
@@ -69,6 +75,10 @@ func (h *DocumentHandler) Upload(w http.ResponseWriter, r *http.Request) {
 
 	doc, vaultWarnings, err := h.ProcessAndSaveDocument(r.Context(), claims, citizenID, header.Filename, mimeType, data, docTypeHint, autoVerify)
 	if err != nil {
+		if errors.Is(err, errUnsupportedFileType) {
+			writeError(w, http.StatusBadRequest, "UNSUPPORTED_FILE_TYPE", "Uploaded file failed signature validation (allowed: JPEG, PNG, WebP, GIF, BMP, TIFF, PDF, plain UTF-8 text)", err.Error())
+			return
+		}
 		handleStoreErr(w, err)
 		return
 	}
@@ -89,12 +99,26 @@ func (h *DocumentHandler) ProcessAndSaveDocument(
 	docTypeHint string,
 	autoVerify bool,
 ) (*models.CitizenDocument, []models.ValidationWarning, error) {
+	if strings.ContainsAny(citizenID, "/\\") || strings.Contains(citizenID, "..") {
+		return nil, nil, store.ErrNotFound
+	}
 	if _, err := h.Store.GetCitizen(ctx, claims, citizenID); err != nil {
 		return nil, nil, err
 	}
 
+	safeFilename := filepath.Base(strings.ReplaceAll(strings.TrimSpace(filename), "\\", "/"))
+	if safeFilename == "." || safeFilename == "/" || safeFilename == "" {
+		safeFilename = "document"
+	}
+	canonicalMime, err := validateUploadedDocument(safeFilename, mimeType, data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", errUnsupportedFileType, err)
+	}
+	mimeType = canonicalMime
+	filename = safeFilename
+
 	docID := uuid.NewString()
-	ext := filepath.Ext(filename)
+	ext := strings.ToLower(filepath.Ext(safeFilename))
 	if ext == "" {
 		ext = ".bin"
 	}
@@ -133,12 +157,13 @@ func (h *DocumentHandler) ProcessAndSaveDocument(
 		doc.ValidationWarnings = []models.ValidationWarning{}
 	}
 
-	if err := h.Store.CreateDocument(ctx, doc); err != nil {
+	if err := h.Store.CreateDocument(ctx, claims, doc); err != nil {
 		return nil, nil, err
 	}
 
 	allDocs, err := h.Store.ListDocumentsByCitizen(ctx, claims, citizenID)
 	if err != nil {
+		log.Printf("WARN document vault consistency list failed (citizen=%s): %v", citizenID, err)
 		return doc, doc.ValidationWarnings, nil
 	}
 	vaultWarnings := ocr.VerifyVaultConsistency(allDocs, time.Now().UTC())
@@ -211,7 +236,7 @@ func (h *DocumentHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	doc.IsVerifiedByUser = req.IsVerifiedByUser
 	doc.ValidationWarnings = ocr.EvaluateSingleDocument(doc, time.Now().UTC())
 
-	if err := h.Store.UpdateDocument(r.Context(), doc); err != nil {
+	if err := h.Store.UpdateDocument(r.Context(), claims, doc); err != nil {
 		handleStoreErr(w, err)
 		return
 	}
@@ -219,7 +244,10 @@ func (h *DocumentHandler) Verify(w http.ResponseWriter, r *http.Request) {
 	// Merge verified fields into citizen profile for autonomous zero-reupload autofill.
 	h.mergeAndSaveCitizenProfile(r.Context(), claims, doc.CitizenID, doc, true, false)
 
-	docs, _ := h.Store.ListDocumentsByCitizen(r.Context(), claims, doc.CitizenID)
+	docs, listErr := h.Store.ListDocumentsByCitizen(r.Context(), claims, doc.CitizenID)
+	if listErr != nil {
+		log.Printf("WARN verify list documents failed (citizen=%s): %v", doc.CitizenID, listErr)
+	}
 	vaultWarnings := ocr.VerifyVaultConsistency(docs, time.Now().UTC())
 	if vaultWarnings == nil {
 		vaultWarnings = []models.ValidationWarning{}
@@ -285,6 +313,12 @@ func (h *DocumentHandler) mergeAndSaveCitizenProfile(
 	doc *models.CitizenDocument,
 	verified, onlyIfSparse bool,
 ) {
+	if len(doc.ExtractedData) == 0 {
+		return
+	}
+	if !verified && doc.ImageQuality != "good" {
+		return
+	}
 	h.profileMergeMu.Lock()
 	defer h.profileMergeMu.Unlock()
 
@@ -296,7 +330,9 @@ func (h *DocumentHandler) mergeAndSaveCitizenProfile(
 		return
 	}
 	mergeDocumentIntoCitizenProfile(&citizenSummary.Citizen, doc, verified)
-	_ = h.Store.UpdateCitizen(ctx, claims, &citizenSummary.Citizen)
+	if err := h.Store.UpdateCitizen(ctx, claims, &citizenSummary.Citizen); err != nil {
+		log.Printf("WARN merge document profile update failed (citizen=%s doc=%s): %v", citizenID, doc.ID, err)
+	}
 }
 
 func mergeDocumentIntoCitizenProfile(citizen *models.Citizen, doc *models.CitizenDocument, verified bool) {
@@ -311,6 +347,10 @@ func mergeDocumentIntoCitizenProfile(citizen *models.Citizen, doc *models.Citize
 		if v == nil || strings.TrimSpace(fmt.Sprintf("%v", v)) == "" {
 			continue
 		}
+		conf := doc.FieldConfidences[k]
+		if !verified && conf > 0 && conf < 0.75 {
+			continue
+		}
 		// Keep Aadhaar/primary identity name authoritative over passbook mismatch unless forced.
 		if k == "full_name" && doc.DocType != "aadhaar" {
 			if _, hasName := citizen.ProfileData["full_name"]; hasName {
@@ -318,7 +358,6 @@ func mergeDocumentIntoCitizenProfile(citizen *models.Citizen, doc *models.Citize
 			}
 		}
 		citizen.ProfileData[k] = v
-		conf := doc.FieldConfidences[k]
 		if conf == 0 {
 			conf = 0.92
 		}
@@ -332,21 +371,123 @@ func mergeDocumentIntoCitizenProfile(citizen *models.Citizen, doc *models.Citize
 }
 
 func normalizeDocType(detected, hint string) string {
+	aliases := map[string]string{
+		"caste":       "caste_certificate",
+		"income":      "income_certificate",
+		"ration":      "ration_card",
+		"samagra":     "samagra_id",
+		"passbook":    "bank_passbook",
+		"land":        "land_record",
+		"domicile":    "domicile_certificate",
+		"marksheet10": "marksheet_10",
+		"marksheet12": "marksheet_12",
+		"birth":       "birth_certificate",
+	}
 	allowed := map[string]bool{
 		"aadhaar": true, "pan": true, "bank_passbook": true,
 		"income_certificate": true, "caste_certificate": true,
 		"land_record": true, "ration_card": true, "samagra_id": true,
-		"domicile_certificate": true, "photo": true, "other": true,
+		"domicile_certificate": true, "marksheet_10": true, "marksheet_12": true,
+		"birth_certificate": true, "photo": true, "other": true,
 	}
-	d := strings.ToLower(strings.TrimSpace(detected))
-	if allowed[d] {
-		return d
+	norm := func(val string) string {
+		v := strings.ToLower(strings.TrimSpace(val))
+		if mapped, ok := aliases[v]; ok {
+			v = mapped
+		}
+		if allowed[v] {
+			return v
+		}
+		return ""
 	}
-	h := strings.ToLower(strings.TrimSpace(hint))
-	if allowed[h] {
-		return h
+	if v := norm(detected); v != "" && v != "other" {
+		return v
+	}
+	if v := norm(hint); v != "" {
+		return v
 	}
 	return "other"
+}
+
+// validateUploadedDocument verifies magic-byte file signatures against allowed document types
+// and rejects HTML/SVG/script/executable payloads or spoofed extensions.
+func validateUploadedDocument(filename, declaredMime string, data []byte) (string, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("empty file")
+	}
+	sample := data
+	if len(sample) > 512 {
+		sample = sample[:512]
+	}
+	lowHead := strings.ToLower(strings.TrimSpace(string(sample)))
+	for _, badSig := range []string{"<html", "<!doctype html", "<script", "<svg", "<?php", "#!/"} {
+		if strings.Contains(lowHead, badSig) {
+			return "", fmt.Errorf("markup or script content is not allowed (%s)", badSig)
+		}
+	}
+	if bytes.HasPrefix(data, []byte("MZ")) || bytes.HasPrefix(data, []byte("\x7fELF")) {
+		return "", fmt.Errorf("executable binaries are not allowed")
+	}
+
+	detected := strings.Split(http.DetectContentType(data), ";")[0]
+	if bytes.HasPrefix(data, []byte("%PDF-")) {
+		detected = "application/pdf"
+	} else if (len(data) >= 4 && ((data[0] == 'I' && data[1] == 'I' && data[2] == 42 && data[3] == 0) || (data[0] == 'M' && data[1] == 'M' && data[2] == 0 && data[3] == 42))) {
+		detected = "image/tiff"
+	}
+
+	ext := strings.ToLower(filepath.Ext(strings.TrimSpace(filename)))
+	switch ext {
+	case ".jpg", ".jpeg":
+		if detected != "image/jpeg" {
+			return "", fmt.Errorf("file extension %s does not match signature %s", ext, detected)
+		}
+	case ".png":
+		if detected != "image/png" {
+			return "", fmt.Errorf("file extension .png does not match signature %s", detected)
+		}
+	case ".webp":
+		if detected != "image/webp" {
+			return "", fmt.Errorf("file extension .webp does not match signature %s", detected)
+		}
+	case ".gif":
+		if detected != "image/gif" {
+			return "", fmt.Errorf("file extension .gif does not match signature %s", detected)
+		}
+	case ".bmp":
+		if detected != "image/bmp" {
+			return "", fmt.Errorf("file extension .bmp does not match signature %s", detected)
+		}
+	case ".tif", ".tiff":
+		if detected != "image/tiff" {
+			return "", fmt.Errorf("file extension %s does not match signature %s", ext, detected)
+		}
+	case ".pdf":
+		if detected != "application/pdf" {
+			return "", fmt.Errorf("file extension .pdf does not match signature %s", detected)
+		}
+	case ".txt":
+		if detected != "text/plain" || !utf8.Valid(data) {
+			return "", fmt.Errorf("text file must be valid non-HTML UTF-8 text (got %s)", detected)
+		}
+	}
+
+	allowed := map[string]bool{
+		"image/jpeg":      true,
+		"image/png":       true,
+		"image/webp":      true,
+		"image/gif":       true,
+		"image/bmp":       true,
+		"image/tiff":      true,
+		"application/pdf": true,
+	}
+	if detected == "text/plain" && (ext == ".txt" || strings.HasPrefix(strings.ToLower(declaredMime), "text/plain")) && utf8.Valid(data) {
+		return "text/plain", nil
+	}
+	if !allowed[detected] {
+		return "", fmt.Errorf("disallowed detected content type %q", detected)
+	}
+	return detected, nil
 }
 
 func resolveMimeType(headerCT, filename string, data []byte) string {

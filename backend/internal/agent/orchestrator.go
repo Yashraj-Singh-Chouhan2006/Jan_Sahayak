@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/gemini"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/i18n"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/ocr"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/rag"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/store"
 )
@@ -44,6 +46,8 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	}
 	langSpec := i18n.NormalizeLanguage(req.Language)
 	req.Language = langSpec.Code
+	// Deterministically mask any 12-digit Aadhaar spoken or typed in transcript before RAG, LLM, or persistence.
+	req.Transcript = ocr.MaskAadhaarString(req.Transcript)
 
 	citizenSummary, err := o.store.GetCitizen(ctx, claims, req.CitizenID)
 	if err != nil {
@@ -60,6 +64,9 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		if err != nil {
 			return nil, err
 		}
+		if conv.CitizenID != citizenSummary.ID {
+			return nil, store.ErrForbidden
+		}
 	} else {
 		conv = &models.Conversation{
 			CitizenID:         citizenSummary.ID,
@@ -67,7 +74,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 			CollectedAnswers:  map[string]any{},
 			Status:            "active",
 		}
-		if err := o.store.CreateConversation(ctx, conv); err != nil {
+		if err := o.store.CreateConversation(ctx, claims, conv); err != nil {
 			return nil, fmt.Errorf("create conversation: %w", err)
 		}
 	}
@@ -76,7 +83,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		conv.CollectedAnswers[k] = v
 	}
 
-	history, err := o.store.ListTurns(ctx, conv.ID, 8)
+	history, err := o.store.ListTurns(ctx, claims, conv.ID, 12)
 	if err != nil {
 		return nil, fmt.Errorf("list turns: %w", err)
 	}
@@ -85,7 +92,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	// is genuinely continuing that active workflow (e.g. "No", "Yes", "submit", "I uploaded...").
 	// Any new question searches freely across all 2,066+ MyScheme records!
 	explicitSlug := rag.DetectExplicitSchemeSlug(req.Transcript)
-	continuing := conv.ActiveSchemeSlug != "" && explicitSlug == "" && isLikelyContinuation(req.Transcript)
+	continuing := conv.ActiveSchemeSlug != "" && explicitSlug == "" && !isExplicitNewDomainOrOffTopic(req.Transcript)
 	targetHint := explicitSlug
 	activeSchemeForPrompt := ""
 	if targetHint == "" && continuing && conv.ActiveSchemeSlug != "" {
@@ -127,6 +134,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	if err != nil {
 		return nil, fmt.Errorf("agent turn: %w", err)
 	}
+	verifyAndGroundDecision(decision, chunks, candidateSchemes, activeSchemeForPrompt)
 
 	for k, v := range decision.ExtractedAnswers {
 		conv.CollectedAnswers[k] = v
@@ -152,28 +160,45 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 			}
 
 			draft = BuildApplicationDraft(&citizenSummary.Citizen, docs, scheme, conv, nil, claims.UserID, existingDraft)
+			var persistErr error
 			if existingDraft != nil {
-				_ = o.store.UpdateApplication(ctx, draft)
+				persistErr = o.store.UpdateApplication(ctx, claims, draft)
 			} else {
-				_ = o.store.CreateApplication(ctx, draft)
+				persistErr = o.store.CreateApplication(ctx, claims, draft)
+			}
+			if persistErr != nil {
+				return nil, fmt.Errorf("persist application draft: %w", persistErr)
 			}
 
-			if decision.ShouldSubmit && draft.Status == "ready" && draft.RiskLevel != "HIGH" {
+			// Voice submission strictly enforces LOW risk (MEDIUM/HIGH require explicit UI review) and citizen consent,
+			// and always marks the output as a local packet — never claiming official portal filing.
+			if decision.ShouldSubmit && draft.Status == "ready" && draft.RiskLevel == "LOW" && citizenSummary.ConsentGiven {
 				now := time.Now().UTC()
 				draft.Status = "submitted"
+				draft.SubmissionMode = "local_packet_prepared"
+				draft.Disclaimer = "Locally prepared application packet ONLY — NOT submitted to any official government portal. File on the scheme's official portal using this verified PDF packet and reference ID."
 				draft.SubmittedAt = &now
 				draft.TrackingRef = GenerateTrackingRef(scheme.Slug, draft.ID)
-				_ = o.store.UpdateApplication(ctx, draft)
+				if err := o.store.UpdateApplication(ctx, claims, draft); err != nil {
+					return nil, fmt.Errorf("finalize local packet: %w", err)
+				}
 				conv.Status = "completed"
-				decision.ReplyHi = fmt.Sprintf("बधाई हो %s जी! आपका %s आवेदन सफलतापूर्वक सबमिट हो गया है। ट्रैकिंग नंबर: %s", citizenSummary.FullName, scheme.NameHi, draft.TrackingRef)
-				decision.ReplyEn = fmt.Sprintf("Submitted! Your %s application was submitted cleanly. Tracking Reference: %s", scheme.NameEn, draft.TrackingRef)
+				decision.ReplyHi = fmt.Sprintf("%s जी, आपका %s स्थानीय आवेदन पैकेट तैयार है (रेफ़रंस: %s)। यह आधिकारिक पोर्टल पर स्वतः सबमिट नहीं हुआ है — कृपया PDF डाउनलोड कर आधिकारिक पोर्टल पर जमा करें।", citizenSummary.FullName, scheme.NameHi, draft.TrackingRef)
+				decision.ReplyEn = fmt.Sprintf("Application packet prepared locally for %s (Ref: %s). NOTE: It has NOT been submitted to an official government portal — download the PDF and file it on the official portal.", scheme.NameEn, draft.TrackingRef)
+				decision.ReplyLocalized = i18n.LocalizeGeneralReply(langSpec.Code, decision.ReplyHi, decision.ReplyEn)
+				decision.SpeechText = decision.ReplyLocalized
+			} else if decision.ShouldSubmit && (draft.RiskLevel != "LOW" || !citizenSummary.ConsentGiven) {
+				decision.ReplyHi = fmt.Sprintf("%s जी, पैकेट तैयार करने से पहले कृपया आवेदन प्रिव्यू में दी गई चेतावनी/सहमति की जांच करें (जोखिम स्तर: %s)।", citizenSummary.FullName, draft.RiskLevel)
+				decision.ReplyEn = fmt.Sprintf("Before preparing your packet for %s, please review and acknowledge warnings/consent in the Application Preview (Risk level: %s).", scheme.NameEn, draft.RiskLevel)
 				decision.ReplyLocalized = i18n.LocalizeGeneralReply(langSpec.Code, decision.ReplyHi, decision.ReplyEn)
 				decision.SpeechText = decision.ReplyLocalized
 			}
 		}
 	}
 
-	_ = o.store.UpdateConversation(ctx, conv)
+	if err := o.store.UpdateConversation(ctx, claims, conv); err != nil {
+		log.Printf("WARN update conversation failed (conv=%s): %v", conv.ID, err)
+	}
 
 	chunkIDs := make([]string, 0, len(chunks))
 	for _, c := range chunks {
@@ -182,13 +207,15 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		}
 	}
 
-	_ = o.store.AppendTurn(ctx, &models.ConversationTurn{
+	if err := o.store.AppendTurn(ctx, claims, &models.ConversationTurn{
 		ConversationID: conv.ID,
 		Role:           "user",
 		Transcript:     req.Transcript,
 		Language:       req.Language,
-	})
-	_ = o.store.AppendTurn(ctx, &models.ConversationTurn{
+	}); err != nil {
+		log.Printf("WARN append user turn failed (conv=%s): %v", conv.ID, err)
+	}
+	if err := o.store.AppendTurn(ctx, claims, &models.ConversationTurn{
 		ConversationID:    conv.ID,
 		Role:              "assistant",
 		Transcript:        decision.ReplyLocalized,
@@ -200,7 +227,9 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 			"should_autofill":  decision.ShouldAutofill,
 			"follow_ups_count": len(decision.FollowUpQuestions),
 		},
-	})
+	}); err != nil {
+		log.Printf("WARN append assistant turn failed (conv=%s): %v", conv.ID, err)
+	}
 
 	missingPrompts := buildMissingDocumentPrompts(langSpec.Code, decision.MatchedSchemes, candidateSchemes)
 	replyLoc := strings.TrimSpace(decision.ReplyLocalized)
@@ -257,35 +286,33 @@ func (o *Orchestrator) collectCandidateSchemes(ctx context.Context, chunks []mod
 	return out
 }
 
-func isLikelyContinuation(transcript string) bool {
+// isExplicitNewDomainOrOffTopic distinguishes a genuine topic/domain switch or out-of-bounds
+// chit-chat from natural nuanced follow-up replies, uncertainties, or clarifications (of any length).
+func isExplicitNewDomainOrOffTopic(transcript string) bool {
 	low := strings.ToLower(strings.TrimSpace(transcript))
-	words := strings.Fields(low)
 
-	newTopicMarkers := []string{
-		"?", "weather", "cricket", "joke", "what", "who", "how", "why", "which",
-		"scholarship", "स्कॉलरशिप", "छात्रवृत्ति", "obc", "ओबीसी", "pension", "पेंशन",
-		"mudra", "ladli", "ayushman", "awas", "kisan", "matsya", "sukanya", "vishwakarma",
-		"क्या", "कौन", "कैसे", "मौसम",
+	offTopicMarkers := []string{
+		"weather", "temperature", "rain", "mausam", "मौसम", "cricket", "football", "ipl",
+		"virat kohli", "joke", "poem", "movie", "song", "recipe", "biryani", "bitcoin",
+		"stock price", "khana kya", "खाना क्या", "धूप कैसी",
 	}
-	for _, nt := range newTopicMarkers {
-		if strings.Contains(low, nt) || strings.Contains(transcript, nt) {
-			return false
+	for _, ot := range offTopicMarkers {
+		if strings.Contains(low, ot) || strings.Contains(transcript, ot) {
+			return true
 		}
 	}
 
-	continuationMarkers := []string{
-		"haan", "han", "yes", "nahi", "nahin", "no", "हाँ", "हां", "नहीं", "ना",
-		"married", "widow", "widowed", "divorced", "विवाहित", "विधवा",
-		"submit", "सबमिट", "confirm", "jama", "uploaded", "upload kar diya", "apply now",
-		"tailor", "silai", "shop", "dukan", "kutcha", "कच्चा",
+	explicitSwitchMarkers := []string{
+		"other scheme", "different scheme", "instead", "skip this", "forgot to ask",
+		"scholarship", "स्कॉलरशिप", "छात्रवृत्ति", "pension", "पेंशन",
+		"matsya", "sukanya", "vishwakarma", "ujjwala",
 	}
-	if len(words) <= 9 {
-		for _, m := range continuationMarkers {
-			if strings.Contains(low, m) || strings.Contains(transcript, m) {
-				return true
-			}
+	for _, sw := range explicitSwitchMarkers {
+		if strings.Contains(low, sw) || strings.Contains(transcript, sw) {
+			return true
 		}
 	}
+
 	return false
 }
 
@@ -344,4 +371,96 @@ func GenerateTrackingRef(schemeSlug, appID string) string {
 		suffix = suffix[:6]
 	}
 	return fmt.Sprintf("JS-%s-2026-%s", shortScheme, suffix)
+}
+
+// verifyAndGroundDecision strips fabricated scheme slugs or non-existent chunk citations
+// emitted by generative models and restores grounded retrieved chunks where needed.
+func verifyAndGroundDecision(decision *gemini.AgentLLMOutput, chunks []models.SchemeChunk, candidates []models.Scheme, fallbackSlug string) {
+	if decision == nil {
+		return
+	}
+	validSlugs := make(map[string]bool, len(candidates)+len(chunks)+1)
+	if fallbackSlug != "" {
+		validSlugs[fallbackSlug] = true
+	}
+	for _, sc := range candidates {
+		if sc.Slug != "" {
+			validSlugs[sc.Slug] = true
+		}
+	}
+	chunkByID := make(map[string]models.SchemeChunk, len(chunks))
+	chunksBySlug := make(map[string][]models.SchemeChunk)
+	for _, ch := range chunks {
+		if ch.SchemeSlug != "" {
+			validSlugs[ch.SchemeSlug] = true
+			chunksBySlug[ch.SchemeSlug] = append(chunksBySlug[ch.SchemeSlug], ch)
+		}
+		if ch.ID != "" {
+			chunkByID[ch.ID] = ch
+		}
+	}
+
+	if decision.Intent == "OUT_OF_SCOPE" {
+		decision.TargetSchemeSlug = ""
+		decision.MatchedSchemes = []models.MatchedSchemeResult{}
+		return
+	}
+
+	if decision.TargetSchemeSlug != "" && !validSlugs[decision.TargetSchemeSlug] {
+		if fallbackSlug != "" {
+			decision.TargetSchemeSlug = fallbackSlug
+		} else if len(chunks) > 0 {
+			decision.TargetSchemeSlug = chunks[0].SchemeSlug
+		} else {
+			decision.TargetSchemeSlug = ""
+		}
+	}
+
+	verifiedMatched := make([]models.MatchedSchemeResult, 0, len(decision.MatchedSchemes))
+	for _, ms := range decision.MatchedSchemes {
+		if !validSlugs[ms.Slug] {
+			continue
+		}
+		var verifiedCitations []models.Citation
+		seenCite := make(map[string]bool)
+		for _, c := range ms.Citations {
+			real, ok := chunkByID[c.ChunkID]
+			if !ok || seenCite[real.ID] {
+				continue
+			}
+			seenCite[real.ID] = true
+			snip := real.Content
+			if len(snip) > 220 {
+				snip = snip[:220] + "..."
+			}
+			verifiedCitations = append(verifiedCitations, models.Citation{
+				ChunkID:    real.ID,
+				SchemeSlug: real.SchemeSlug,
+				Section:    real.SectionTitle,
+				Snippet:    snip,
+				Similarity: real.Similarity,
+			})
+		}
+		if len(verifiedCitations) == 0 {
+			for _, ch := range chunksBySlug[ms.Slug] {
+				snip := ch.Content
+				if len(snip) > 220 {
+					snip = snip[:220] + "..."
+				}
+				verifiedCitations = append(verifiedCitations, models.Citation{
+					ChunkID:    ch.ID,
+					SchemeSlug: ch.SchemeSlug,
+					Section:    ch.SectionTitle,
+					Snippet:    snip,
+					Similarity: ch.Similarity,
+				})
+				if len(verifiedCitations) >= 3 {
+					break
+				}
+			}
+		}
+		ms.Citations = verifiedCitations
+		verifiedMatched = append(verifiedMatched, ms)
+	}
+	decision.MatchedSchemes = verifiedMatched
 }

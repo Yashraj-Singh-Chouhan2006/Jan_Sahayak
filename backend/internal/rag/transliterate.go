@@ -123,10 +123,26 @@ func ExpandMultilingualSearchTerms(text string) string {
 		}
 	}
 
-	// 2. Phonetic Devanagari -> Latin transliteration for scheme names & English loanwords
-	if lat := TransliterateDevanagari(text); lat != "" {
+	// 2. Phonetic Devanagari -> Latin transliteration ONLY for unmapped proper nouns/scheme names
+	// (avoids polluting clean bilingual expansions with noisy spellings like "obisi"/"kolej").
+	var extraUnknown []string
+	for _, word := range strings.Fields(text) {
+		matchedKnown := false
+		for k := range expansions {
+			if strings.Contains(word, k) || strings.Contains(strings.ToLower(word), k) {
+				matchedKnown = true
+				break
+			}
+		}
+		if !matchedKnown {
+			if lat := TransliterateDevanagari(word); lat != "" && len(lat) >= 3 {
+				extraUnknown = append(extraUnknown, lat)
+			}
+		}
+	}
+	if len(extraUnknown) > 0 {
 		b.WriteByte(' ')
-		b.WriteString(lat)
+		b.WriteString(strings.Join(extraUnknown, " "))
 	}
 
 	return b.String()

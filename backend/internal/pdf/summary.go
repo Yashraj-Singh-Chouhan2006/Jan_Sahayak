@@ -21,15 +21,20 @@ func RenderApplicationSummary(citizen *models.Citizen, scheme *models.Scheme, ap
 	doc.SetFillColor(18, 74, 128)
 	doc.Rect(15, 15, 180, 22, "F")
 	doc.SetTextColor(255, 255, 255)
-	doc.SetFont("Helvetica", "B", 16)
-	doc.SetXY(20, 19)
-	doc.Cell(170, 8, "JanSahayak - Verified Welfare Application Packet")
-	doc.SetFont("Helvetica", "", 10)
-	doc.SetXY(20, 28)
-	doc.Cell(170, 5, fmt.Sprintf("Scheme: %s (%s) | Status: %s", scheme.NameEn, scheme.Slug, strings.ToUpper(app.Status)))
+	doc.SetFont("Helvetica", "B", 15)
+	doc.SetXY(20, 18)
+	doc.Cell(170, 8, "JanSahayak - Ready-to-File Application Packet")
+	doc.SetFont("Helvetica", "", 9.5)
+	doc.SetXY(20, 27)
+	doc.Cell(170, 5, fmt.Sprintf("Scheme: %s (%s) | Packet Status: %s", scheme.NameEn, scheme.Slug, strings.ToUpper(app.Status)))
+
+	doc.SetTextColor(160, 65, 0)
+	doc.SetXY(15, 40)
+	doc.SetFont("Helvetica", "B", 8.5)
+	doc.Cell(180, 5, "NOTICE: Locally prepared packet ONLY. File on the official scheme portal using your verified details below.")
 
 	doc.SetTextColor(30, 30, 30)
-	doc.SetXY(15, 44)
+	doc.SetXY(15, 47)
 	doc.SetFont("Helvetica", "B", 11)
 	doc.Cell(90, 6, fmt.Sprintf("Applicant: %s (%s, %s)", citizen.FullName, citizen.District, citizen.StateCode))
 	doc.Cell(90, 6, fmt.Sprintf("Risk Level: %s", app.RiskLevel))
@@ -37,7 +42,7 @@ func RenderApplicationSummary(citizen *models.Citizen, scheme *models.Scheme, ap
 
 	if app.TrackingRef != "" {
 		doc.SetFont("Helvetica", "B", 10)
-		doc.Cell(180, 6, fmt.Sprintf("Tracking Reference: %s | Generated: %s", app.TrackingRef, time.Now().UTC().Format("2006-01-02 15:04 UTC")))
+		doc.Cell(180, 6, fmt.Sprintf("Local Packet Ref: %s | Generated: %s", app.TrackingRef, time.Now().UTC().Format("2006-01-02 15:04 UTC")))
 		doc.Ln(8)
 	} else {
 		doc.SetFont("Helvetica", "", 10)
