@@ -90,8 +90,10 @@ export async function launchEphemeralBrowser({ headless = false } = {}) {
 export async function fillVisibleSafeFields(
   page,
   fields,
-  state = { populated: [], skippedHumanGates: [], missingControls: [] }
+  state = { populated: [], skippedHumanGates: [], skippedUserEdited: [], missingControls: [] },
+  options = { allowOverwrite: false }
 ) {
+  if (!Array.isArray(state.skippedUserEdited)) state.skippedUserEdited = [];
   for (const field of fields) {
     if (field.human_gate || field.value === undefined || field.value === null || field.value === "") {
       if (!state.skippedHumanGates.includes(field.internal_field)) {
@@ -105,7 +107,10 @@ export async function fillVisibleSafeFields(
 
     // Locate input/select/textarea cleanly inside page using verified selector first, then accessible label matching.
     const result = await page.evaluate(
-      ({ fieldName, val, hintsList, verifiedSelectors, humanGateSource, stateMap }) => {
+      ({ fieldName, val, hintsList, verifiedSelectors, humanGateSource, stateMap, allowOverwrite }) => {
+        if (document.getElementById("stage2FormContainer")?.getAttribute("data-session-expired") === "true") {
+          return { status: "session_expired", field: fieldName };
+        }
         const humanRe = new RegExp(humanGateSource, "i");
         if (fieldName === "mobile_number") {
           const digits = String(val || "").replace(/\D/g, "");
@@ -118,7 +123,7 @@ export async function fillVisibleSafeFields(
         const normTxt = (t) =>
           String(t || "")
             .toLowerCase()
-            .replace(/[*_:()[\]]/g, " ")
+            .replace(/[*_:()[\]/.]/g, " ")
             .replace(/\s+/g, " ")
             .trim();
 
@@ -193,23 +198,32 @@ export async function fillVisibleSafeFields(
           return { status: "blocked_human_gate", field: fieldName };
         }
 
+        if (!allowOverwrite && target.tagName !== "SELECT" && target.type !== "radio" && target.type !== "checkbox" && target.value.trim() !== "") {
+          return { status: "skipped_user_edited", field: fieldName };
+        }
+
         const want = String(val);
         if (target.tagName === "SELECT") {
           const wantNorm = normTxt(want);
           const opt = Array.from(target.options).find(
-            (o) => normTxt(o.value) === wantNorm || normTxt(o.textContent) === wantNorm || normTxt(o.textContent).includes(wantNorm)
+            (o) => o.value !== "0" && o.value !== "" && (normTxt(o.value) === wantNorm || normTxt(o.textContent) === wantNorm || normTxt(o.textContent).includes(wantNorm))
           );
           if (!opt) {
             return { status: "option_not_loaded", field: fieldName, want };
           }
-          target.value = opt.value;
-          target.dispatchEvent(new Event("change", { bubbles: true }));
-          target.dispatchEvent(new Event("blur", { bubbles: true }));
+          if (target.value !== opt.value) {
+            target.value = opt.value;
+            target.dispatchEvent(new Event("change", { bubbles: true }));
+            target.dispatchEvent(new Event("blur", { bubbles: true }));
+          }
           return { status: "filled_select", field: fieldName };
         }
 
         if (target.type === "radio") {
           const radios = document.querySelectorAll(`input[type="radio"][name="${CSS.escape(target.name)}"]`);
+          if (!allowOverwrite && Array.from(radios).some((r) => r.checked)) {
+            return { status: "skipped_user_edited", field: fieldName };
+          }
           const wantNorm = normTxt(want);
           for (const r of radios) {
             const rDesc = normTxt(`${r.value} ${labelFor(r)}`);
@@ -236,10 +250,19 @@ export async function fillVisibleSafeFields(
         verifiedSelectors: selectors,
         humanGateSource: HUMAN_GATE_RE.source,
         stateMap: STATE_CODE_MAP,
+        allowOverwrite: Boolean(options?.allowOverwrite),
       }
     );
 
-    if (result.status === "blocked_human_gate") {
+    if (result.status === "session_expired") {
+      state.portalState = "SESSION_EXPIRED";
+      return state;
+    }
+    if (result.status === "skipped_user_edited") {
+      if (!state.skippedUserEdited.includes(field.internal_field)) {
+        state.skippedUserEdited.push(field.internal_field);
+      }
+    } else if (result.status === "blocked_human_gate") {
       if (!state.skippedHumanGates.includes(field.internal_field)) {
         state.skippedHumanGates.push(field.internal_field);
       }
@@ -279,7 +302,10 @@ export async function inspectPortalGatesAndErrors(page) {
       }
     }
     const validationErrors = [];
-    for (const errEl of document.querySelectorAll('[aria-invalid="true"], .validation-error, .field-error, [data-validation-error="true"]')) {
+    for (const errEl of document.querySelectorAll(
+      '#ContentPlaceHolder1_lblErrormsg, #ContentPlaceHolder1_lblSessionError, [aria-invalid="true"], .validation-error, .field-error, [data-validation-error="true"]'
+    )) {
+      if (errEl.classList?.contains("hidden")) continue;
       const txt = (errEl.innerText || errEl.textContent || "").trim();
       if (txt) validationErrors.push(txt);
     }
@@ -295,6 +321,7 @@ export async function runAssistSession({
   page,
   sessionPlan,
   targetUrl,
+  allowOverwrite = false,
   fileUploads = {},
   onStage1HumanGate,
   onFinalHumanReview,
@@ -314,6 +341,7 @@ export async function runAssistSession({
     portalState: "PORTAL_OPENED",
     populated: [],
     skippedHumanGates: [],
+    skippedUserEdited: [],
     missingControls: [],
     uploadedDocuments: [],
     validationErrors: [],
@@ -323,30 +351,46 @@ export async function runAssistSession({
     statusVerificationSource: "",
   };
 
-  // Stage 1: Fill non-sensitive Stage 1 fields (e.g., Rural/Urban radio, Mobile, State dropdown)
-  const stage1Fields = sessionPlan.populated_fields.filter((f) => f.portal_step === "stage_1_otp_gate");
-  await fillVisibleSafeFields(page, stage1Fields, telemetry);
+  // Abort cleanly if session is already expired on the page
+  const expiredBeforeStart = await page.evaluate(
+    () => document.getElementById("stage2FormContainer")?.getAttribute("data-session-expired") === "true"
+  );
+  if (expiredBeforeStart) {
+    const errInspect = await inspectPortalGatesAndErrors(page);
+    telemetry.portalState = "SESSION_EXPIRED";
+    telemetry.validationErrors.push(...errInspect.validationErrors);
+    return telemetry;
+  }
+
+  // Stage 1: Fill non-sensitive Stage 1 fields (e.g., Mobile, State dropdown)
+  const stage1Fields = sessionPlan.populated_fields.filter((f) => f.portal_step === "stage_1_otp_gate" || f.portal_step === "step1_initial_gate");
+  await fillVisibleSafeFields(page, stage1Fields, telemetry, { allowOverwrite });
 
   const stage1Inspection = await inspectPortalGatesAndErrors(page);
   telemetry.validationErrors.push(...stage1Inspection.validationErrors);
 
-  // HARD STOP at Stage 1 Gate (Aadhaar + CAPTCHA + Mobile/Aadhaar OTP)
-  if (stage1Inspection.gates.length > 0) {
+  // HARD STOP at Stage 1 Gate ONLY when Stage 1 auth controls (Aadhaar / CAPTCHA / OTP) are actually rendered
+  const stage1AuthGates = stage1Inspection.gates.filter((g) => /aadhaar|aadhar|captcha|capcha|otp|txtsrch/i.test(`${g.id} ${g.name} ${g.label}`));
+  if (stage1AuthGates.length > 0) {
     telemetry.portalState = "AWAITING_USER_ACTION";
     if (typeof onStage1HumanGate === "function") {
-      await onStage1HumanGate({ page, gates: stage1Inspection.gates, telemetry });
+      await onStage1HumanGate({ page, gates: stage1AuthGates, telemetry });
     }
   }
 
   // Stage 2: Main registration form fields & cascading dropdowns (ordered carefully so parent dropdowns run first)
-  const stage2Fields = sessionPlan.populated_fields.filter((f) => f.portal_step !== "stage_1_otp_gate");
+  const stage2Fields = sessionPlan.populated_fields.filter((f) => f.portal_step !== "stage_1_otp_gate" && f.portal_step !== "step1_initial_gate");
   // Pass 1 fills top-level dropdowns/fields; Pass 2 fills dependent child dropdowns after cascade resolves.
   const independentFields = stage2Fields.filter((f) => !f.depends_on);
   const dependentFields = stage2Fields.filter((f) => Boolean(f.depends_on));
 
-  await fillVisibleSafeFields(page, independentFields, telemetry);
+  await fillVisibleSafeFields(page, independentFields, telemetry, { allowOverwrite });
   telemetry.missingControls = []; // reset before dependent cascade pass
-  await fillVisibleSafeFields(page, dependentFields, telemetry);
+  await fillVisibleSafeFields(page, dependentFields, telemetry, { allowOverwrite });
+
+  if (telemetry.portalState === "SESSION_EXPIRED") {
+    return telemetry;
+  }
 
   // Conditional document uploads if provided by citizen locally via file inputs
   for (const [docKey, filePath] of Object.entries(fileUploads || {})) {
@@ -383,7 +427,7 @@ export async function runAssistSession({
     await onAfterHumanSubmit({ page, telemetry });
   }
 
-  // Extract official acknowledgement ONLY if page shows post-submit confirmation content
+  // Extract acknowledgement ONLY if page shows post-submit confirmation content
   const ack = await page.evaluate(() => {
     const ackNode = document.querySelector("[data-acknowledgement], #acknowledgementBox, .acknowledgement");
     const txt = ackNode ? ackNode.innerText : document.body?.innerText || "";
@@ -396,11 +440,14 @@ export async function runAssistSession({
   });
 
   if (ack.ref && !ack.ref.toUpperCase().startsWith("JS-")) {
-    telemetry.portalState = "SUBMITTED";
+    const isSimulatedRef = ack.ref.toUpperCase().startsWith("SIMULATED-");
+    telemetry.portalState = isSimulatedRef ? "SIMULATED_SUBMITTED" : "SUBMITTED";
     telemetry.externalRef = ack.ref;
     telemetry.acknowledgementText = ack.text;
     telemetry.portalUrl = ack.href;
-    telemetry.statusVerificationSource = "official_portal_acknowledgement";
+    telemetry.statusVerificationSource = isSimulatedRef
+      ? "local_simulation_acknowledgement"
+      : "official_portal_acknowledgement";
   }
 
   return telemetry;

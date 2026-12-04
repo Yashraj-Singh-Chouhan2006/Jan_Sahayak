@@ -68,6 +68,7 @@ func TestPortalStateMachineAndEvidenceAntiSpoofing(t *testing.T) {
 		{FinalReviewApproved: false, ExternalRef: "PMK-123456", PortalName: "PM-KISAN", PortalURL: "https://pmkisan.gov.in/", AcknowledgementText: "Saved", StatusVerificationSource: "official_portal_acknowledgement"},
 		{FinalReviewApproved: true, ExternalRef: "JS-PMKISAN-2026-ABCDEF", PortalName: "PM-KISAN", PortalURL: "https://pmkisan.gov.in/", AcknowledgementText: "Saved", StatusVerificationSource: "official_portal_acknowledgement"},
 		{FinalReviewApproved: true, ExternalRef: "MOCK-998877", PortalName: "PM-KISAN", PortalURL: "https://pmkisan.gov.in/", AcknowledgementText: "Saved", StatusVerificationSource: "official_portal_acknowledgement"},
+		{FinalReviewApproved: true, ExternalRef: "SIMULATED-REF-2026-123456", PortalName: "PM-KISAN", PortalURL: "https://pmkisan.gov.in/", AcknowledgementText: "Saved", StatusVerificationSource: "official_portal_acknowledgement"},
 		{FinalReviewApproved: true, ExternalRef: "PMK-2026-998877", PortalName: "PM-KISAN", PortalURL: "https://pmkisan.gov.in/", AcknowledgementText: "Saved", StatusVerificationSource: "local_packet_prepared"},
 	}
 	for i, tc := range badCases {
@@ -130,7 +131,7 @@ func TestPMKisanAdapterValidationDependenciesAndPIIMinimization(t *testing.T) {
 			"district":                         "Sehore",
 			"bank_name":                        "State Bank of India",
 			"bank_ifsc":                        "SBIN0004321",
-			"bank_account_no":                  "30981234567",
+			"bank_account_no":                  "900011223344",
 			"khasra_number":                    "142/2",
 			"land_area_hectares":               1.4,
 			"family_govt_employee_or_taxpayer": false,
@@ -148,13 +149,19 @@ func TestPMKisanAdapterValidationDependenciesAndPIIMinimization(t *testing.T) {
 	if !plan.FinalReviewRequired || !plan.Validation.Ready {
 		t.Fatalf("expected ready & FinalReviewRequired=true, got %+v", plan)
 	}
-	var gotMob, gotState any
+	var gotMob, gotState, gotDOB, gotAcct any
 	for _, f := range plan.PopulatedFields {
 		if f.InternalField == "mobile_number" {
 			gotMob = f.Value
 		}
 		if f.InternalField == "state_code" {
 			gotState = f.Value
+		}
+		if f.InternalField == "dob" {
+			gotDOB = f.Value
+		}
+		if f.InternalField == "bank_account_no" {
+			gotAcct = f.Value
 		}
 		if f.InternalField == "aadhaar_masked" || f.InternalField == "captcha_code" || f.InternalField == "portal_aadhaar_consent" || f.InternalField == "portal_self_declaration" {
 			if f.Value != nil {
@@ -171,6 +178,10 @@ func TestPMKisanAdapterValidationDependenciesAndPIIMinimization(t *testing.T) {
 	if gotState != "MADHYA PRADESH" {
 		t.Fatalf("expected PM-KISAN option MADHYA PRADESH for state MP, got %v", gotState)
 	}
+	if gotAcct != "900011223344" {
+		t.Fatalf("expected 12-digit bank_account_no 900011223344 preserved (not masked as Aadhaar), got %v", gotAcct)
+	}
+	_ = gotDOB
 
 	// OfficialAPIAdapter must refuse unconfigured API execution honestly.
 	apiAdapter := &portal.OfficialAPIAdapter{}

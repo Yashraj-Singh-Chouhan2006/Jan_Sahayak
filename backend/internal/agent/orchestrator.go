@@ -41,11 +41,6 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	if strings.TrimSpace(req.Transcript) == "" {
 		return nil, fmt.Errorf("transcript is required")
 	}
-	if req.Language == "" {
-		req.Language = "hi-IN"
-	}
-	langSpec := i18n.NormalizeLanguage(req.Language)
-	req.Language = langSpec.Code
 	// Deterministically mask any 12-digit Aadhaar spoken or typed in transcript before RAG, LLM, or persistence.
 	req.Transcript = ocr.MaskAadhaarString(req.Transcript)
 
@@ -79,41 +74,63 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		}
 	}
 
+	if conv.CollectedAnswers == nil {
+		conv.CollectedAnswers = map[string]any{}
+	}
 	for k, v := range req.Answers {
 		conv.CollectedAnswers[k] = v
 	}
+
+	langStr := strings.TrimSpace(req.Language)
+	if langStr == "" {
+		if prevLang, ok := conv.CollectedAnswers[lastLanguageKey].(string); ok && prevLang != "" {
+			langStr = prevLang
+		}
+		if detected := i18n.DetectScriptLanguage(req.Transcript); detected != "" && (langStr == "" || detected != "en-IN") {
+			langStr = detected
+		}
+	} else if detected := i18n.DetectScriptLanguage(req.Transcript); detected != "" && detected != "en-IN" && detected != "hi-IN" {
+		// Auto-adapt if citizen switches natively into a distinct regional script (Marathi/Tamil/Bengali/etc.)
+		langStr = detected
+	}
+	if langStr == "" {
+		langStr = "hi-IN"
+	}
+	langSpec := i18n.NormalizeLanguage(langStr)
+	req.Language = langSpec.Code
+	conv.CollectedAnswers[lastLanguageKey] = langSpec.Code
 
 	history, err := o.store.ListTurns(ctx, claims, conv.ID, 12)
 	if err != nil {
 		return nil, fmt.Errorf("list turns: %w", err)
 	}
 
-	// Only lock RAG retrieval to the previous ActiveSchemeSlug when the user's message
-	// is genuinely continuing that active workflow (e.g. "No", "Yes", "submit", "I uploaded...").
-	// Any new question searches freely across all 2,066+ MyScheme records!
-	explicitSlug := rag.DetectExplicitSchemeSlug(req.Transcript)
-	continuing := conv.ActiveSchemeSlug != "" && explicitSlug == "" && !isExplicitNewDomainOrOffTopic(req.Transcript)
-	targetHint := explicitSlug
-	activeSchemeForPrompt := ""
-	if targetHint == "" && continuing && conv.ActiveSchemeSlug != "" {
-		targetHint = conv.ActiveSchemeSlug
-		activeSchemeForPrompt = conv.ActiveSchemeSlug
-	} else if explicitSlug != "" {
-		activeSchemeForPrompt = explicitSlug
+	topic := ResolveTopicContext(req.Transcript, conv.ActiveSchemeSlug, conv.CollectedAnswers)
+	filteredHistory := IsolateConversationHistory(history, topic)
+
+	activeSchemeForPrompt := topic.ActiveSchemeSlug
+	targetSlugs := topic.TargetSlugs
+
+	var chunks []models.SchemeChunk
+	if !topic.IsOutOfScope {
+		chunks, err = o.retriever.RetrieveContextMulti(ctx, &citizenSummary.Citizen, req.Transcript, targetSlugs, 10)
+		if err != nil {
+			return nil, fmt.Errorf("rag retrieval: %w", err)
+		}
 	}
 
-	chunks, err := o.retriever.RetrieveContext(ctx, &citizenSummary.Citizen, req.Transcript, targetHint, 8)
-	if err != nil {
-		return nil, fmt.Errorf("rag retrieval: %w", err)
-	}
-
-	candidateSchemes := o.collectCandidateSchemes(ctx, chunks, activeSchemeForPrompt)
+	candidateSchemes := o.collectCandidateSchemesMulti(ctx, chunks, targetSlugs)
 
 	promptIn := gemini.AgentPromptInput{
-		Transcript:       req.Transcript,
-		Language:         req.Language,
-		ActiveSchemeSlug: activeSchemeForPrompt,
-		IsContinuation:   continuing,
+		Transcript:         req.Transcript,
+		Language:           req.Language,
+		ActiveSchemeSlug:   activeSchemeForPrompt,
+		TargetSchemeSlugs:  targetSlugs,
+		PreviousSchemeSlug: topic.PreviousSlug,
+		IsContinuation:     topic.IsContinuation,
+		IsComparison:       topic.IsComparison,
+		IsBroadDiscovery:   topic.IsBroadDiscovery,
+		TopicSwitched:      topic.TopicSwitched,
 		Vault: gemini.VaultSnapshot{
 			CitizenID:          citizenSummary.ID,
 			FullName:           citizenSummary.FullName,
@@ -127,7 +144,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 		ExplicitAnswers:  req.Answers,
 		RetrievedChunks:  chunks,
 		CandidateSchemes: candidateSchemes,
-		History:          history,
+		History:          filteredHistory,
 	}
 
 	decision, err := o.ai.RunAgentTurn(ctx, promptIn)
@@ -139,11 +156,23 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	for k, v := range decision.ExtractedAnswers {
 		conv.CollectedAnswers[k] = v
 	}
-	if decision.Intent == "OUT_OF_SCOPE" {
+	if decision.Intent == "OUT_OF_SCOPE" || topic.IsOutOfScope {
 		// Clear sticky active scheme when user asks an unrelated out-of-bounds question.
+		conv.ActiveSchemeSlug = ""
+	} else if topic.IsBroadDiscovery && decision.TargetSchemeSlug == "" {
+		// Ambiguous category search leaves single-scheme lock cleared until citizen clarifies.
 		conv.ActiveSchemeSlug = ""
 	} else if decision.TargetSchemeSlug != "" {
 		conv.ActiveSchemeSlug = decision.TargetSchemeSlug
+		RecordSchemeHistory(conv.CollectedAnswers, decision.TargetSchemeSlug)
+		for _, extra := range targetSlugs {
+			if extra != "" && extra != decision.TargetSchemeSlug {
+				RecordSchemeHistory(conv.CollectedAnswers, extra)
+			}
+		}
+	} else if topic.TopicSwitched {
+		conv.ActiveSchemeSlug = activeSchemeForPrompt
+		RecordSchemeHistory(conv.CollectedAnswers, activeSchemeForPrompt)
 	}
 
 	var draft *models.Application
@@ -262,7 +291,7 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	}, nil
 }
 
-func (o *Orchestrator) collectCandidateSchemes(ctx context.Context, chunks []models.SchemeChunk, prioritySlug string) []models.Scheme {
+func (o *Orchestrator) collectCandidateSchemesMulti(ctx context.Context, chunks []models.SchemeChunk, prioritySlugs []string) []models.Scheme {
 	seen := make(map[string]bool)
 	var out []models.Scheme
 
@@ -276,44 +305,16 @@ func (o *Orchestrator) collectCandidateSchemes(ctx context.Context, chunks []mod
 		}
 	}
 
-	addSlug(prioritySlug)
+	for _, ps := range prioritySlugs {
+		addSlug(ps)
+	}
 	for _, ch := range chunks {
 		addSlug(ch.SchemeSlug)
-		if len(out) >= 6 {
+		if len(out) >= 8 {
 			break
 		}
 	}
 	return out
-}
-
-// isExplicitNewDomainOrOffTopic distinguishes a genuine topic/domain switch or out-of-bounds
-// chit-chat from natural nuanced follow-up replies, uncertainties, or clarifications (of any length).
-func isExplicitNewDomainOrOffTopic(transcript string) bool {
-	low := strings.ToLower(strings.TrimSpace(transcript))
-
-	offTopicMarkers := []string{
-		"weather", "temperature", "rain", "mausam", "मौसम", "cricket", "football", "ipl",
-		"virat kohli", "joke", "poem", "movie", "song", "recipe", "biryani", "bitcoin",
-		"stock price", "khana kya", "खाना क्या", "धूप कैसी",
-	}
-	for _, ot := range offTopicMarkers {
-		if strings.Contains(low, ot) || strings.Contains(transcript, ot) {
-			return true
-		}
-	}
-
-	explicitSwitchMarkers := []string{
-		"other scheme", "different scheme", "instead", "skip this", "forgot to ask",
-		"scholarship", "स्कॉलरशिप", "छात्रवृत्ति", "pension", "पेंशन",
-		"matsya", "sukanya", "vishwakarma", "ujjwala",
-	}
-	for _, sw := range explicitSwitchMarkers {
-		if strings.Contains(low, sw) || strings.Contains(transcript, sw) {
-			return true
-		}
-	}
-
-	return false
 }
 
 func buildMissingDocumentPrompts(langCode string, matched []models.MatchedSchemeResult, schemes []models.Scheme) []models.MissingDocumentPrompt {
@@ -338,10 +339,8 @@ func buildMissingDocumentPrompts(langCode string, matched []models.MatchedScheme
 			lblHi := i18n.DocLabelLocalized("hi-IN", docType)
 			lblLoc := i18n.DocLabelLocalized(langCode, docType)
 			reasonEn := fmt.Sprintf("Required to complete %s application.", sName)
-			reasonLoc := reasonEn
-			if langCode == "hi-IN" {
-				reasonLoc = fmt.Sprintf("%s आवेदन पूरा करने के लिए आवश्यक।", ms.NameHi)
-			}
+			reasonHi := fmt.Sprintf("%s आवेदन पूरा करने के लिए आवश्यक।", ms.NameHi)
+			reasonLoc := i18n.LocalizeGeneralReply(langCode, reasonHi, reasonEn)
 			prompts = append(prompts, models.MissingDocumentPrompt{
 				DocType:         docType,
 				LabelEn:         lblEn,

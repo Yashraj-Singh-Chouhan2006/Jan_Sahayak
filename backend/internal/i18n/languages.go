@@ -73,19 +73,50 @@ func DocLabelLocalized(langCode, docType string) string {
 		"ration_card":          "रेशन कार्ड",
 		"samagra_id":           "समग्र आयडी",
 		"domicile_certificate": "रहिवासी दाखला",
+		"photo":                "पासपोर्ट फोटो",
 	}
-	if l == "en-IN" {
-		if v, ok := enMap[docType]; ok {
-			return v
-		}
+	langTables := map[string]map[string]string{
+		"hi-IN": hiMap,
+		"en-IN": enMap,
+		"mr-IN": mrMap,
+		"gu-IN": {
+			"aadhaar": "આધાર કાર્ડ", "bank_passbook": "બેંક પાસબુક", "pan": "પાન કાર્ડ",
+			"income_certificate": "આવકનો દાખલો", "caste_certificate": "જાતિનો દાખલો",
+			"land_record": "જમીન રેકોર્ડ (7/12)", "ration_card": "રેશન કાર્ડ", "photo": "પાસપોર્ટ ફોટો",
+		},
+		"bn-IN": {
+			"aadhaar": "আধার কার্ড", "bank_passbook": "ব্যাংক পাসবুক", "pan": "প্যান কার্ড",
+			"income_certificate": "আয়ের শংসাপত্র", "caste_certificate": "জাতিগত শংসাপত্র",
+			"land_record": "জমির খতিয়ান", "ration_card": "রেশন কার্ড", "photo": "পাসপোর্ট ছবি",
+		},
+		"ta-IN": {
+			"aadhaar": "ஆதார் அட்டை", "bank_passbook": "வங்கிப் பாஸ்புக்", "pan": "பான் கார்டு",
+			"income_certificate": "வருமானச் சான்றிதழ்", "caste_certificate": "சாதிச் சான்றிதழ்",
+			"land_record": "நில ஆவணம் (பட்டா)", "ration_card": "ரேஷன் அட்டை", "photo": "பாஸ்போர்ட் புகைப்படம்",
+		},
+		"te-IN": {
+			"aadhaar": "ఆధార్ కార్డు", "bank_passbook": "బ్యాంకు పాస్‌బుక్", "pan": "పాన్ కార్డు",
+			"income_certificate": "ఆదాయ ధృవీకరణ పత్రం", "caste_certificate": "కుల ధృవీకరణ పత్రం",
+			"land_record": "భూమి పత్రం (పట్టా)", "ration_card": "రేషన్ కార్డు", "photo": "పాస్‌పోర్ట్ ఫోటో",
+		},
+		"kn-IN": {
+			"aadhaar": "ಆಧಾರ್ ಕಾರ್ಡ್", "bank_passbook": "ಬ್ಯಾಂಕ್ ಪಾಸ್‌ಬುಕ್", "pan": "ಪ್ಯಾನ್ ಕಾರ್ಡ್",
+			"income_certificate": "ಆದಾಯ ಪ್ರಮಾಣಪತ್ರ", "caste_certificate": "ಜಾತಿ ಪ್ರಮಾಣಪತ್ರ",
+			"land_record": "ಭೂ ದಾಖಲೆ (ಪಹಣಿ)", "ration_card": "ರೇಷನ್ ಕಾರ್ಡ್", "photo": "ಪಾಸ್‌ಪೋರ್ಟ್ ಫೋಟೋ",
+		},
+		"pa-IN": {
+			"aadhaar": "ਆਧਾਰ ਕਾਰਡ", "bank_passbook": "ਬੈਂਕ ਪਾਸਬੁੱਕ", "pan": "ਪੈਨ ਕਾਰਡ",
+			"income_certificate": "ਆਮਦਨ ਸਰਟੀਫਿਕੇਟ", "caste_certificate": "ਜਾਤੀ ਸਰਟੀਫਿਕੇਟ",
+			"land_record": "ਜ਼ਮੀਨ ਰਿਕਾਰਡ (ਫ਼ਰਦ)", "ration_card": "ਰਾਸ਼ਨ ਕਾਰਡ", "photo": "ਪਾਸਪੋਰਟ ਫੋਟੋ",
+		},
+		"ml-IN": {
+			"aadhaar": "ആധാർ കാർഡ്", "bank_passbook": "ബാങ്ക് പാസ്ബുക്ക്", "pan": "പാൻ കാർഡ്",
+			"income_certificate": "വരുമാന സർട്ടിഫിക്കറ്റ്", "caste_certificate": "ജാതി സർട്ടിഫിക്കറ്റ്",
+			"land_record": "ഭൂരേഖ", "ration_card": "റേഷൻ കാർഡ്", "photo": "പാസ്‌പോർട്ട് ഫോട്ടോ",
+		},
 	}
-	if l == "mr-IN" {
-		if v, ok := mrMap[docType]; ok {
-			return v
-		}
-	}
-	if l == "hi-IN" {
-		if v, ok := hiMap[docType]; ok {
+	if tbl, ok := langTables[l]; ok {
+		if v, ok2 := tbl[docType]; ok2 {
 			return v
 		}
 	}
@@ -145,24 +176,22 @@ func LocalizeGeneralReply(langCode, replyHi, replyEn string) string {
 	case "hi-IN":
 		return replyHi
 	case "mr-IN":
-		return "[मराठी] " + replyEn + " (तुम्ही वर अपलोड केलेले कागदपत्र आधीच वापरले आहेत.)"
-	case "bn-IN":
-		return "[বাংলা] " + replyEn
-	case "ta-IN":
-		return "[தமிழ்] " + replyEn
-	case "te-IN":
-		return "[తెలుగు] " + replyEn
-	case "gu-IN":
-		return "[ગુજરાતી] " + replyEn
-	case "kn-IN":
-		return "[ಕನ್ನಡ] " + replyEn
-	case "pa-IN":
-		return "[ਪੰਜਾਬੀ] " + replyEn
-	case "ml-IN":
-		return "[മലയാളം] " + replyEn
-	case "or-IN":
-		return "[ଓଡ଼ିଆ] " + replyEn
+		return LocalizeNativeFraming(l, "", "", "सरकारी योजना", replyHi, replyEn, replyHi, nil, nil)
 	default:
-		return replyHi
+		subjectMap := map[string]string{
+			"gu-IN": "સરકારી યોજના",
+			"bn-IN": "সরকারি প্রকল্প",
+			"ta-IN": "அரசு திட்டம்",
+			"te-IN": "ప్రభుత్వ పథకం",
+			"kn-IN": "ಸರ್ಕಾರಿ ಯೋಜನೆ",
+			"ml-IN": "സർക്കാർ പദ്ധതി",
+			"pa-IN": "ਸਰਕਾਰੀ ਯੋਜਨਾ",
+			"or-IN": "ସରକାରୀ ଯୋଜନା",
+		}
+		subj := subjectMap[l]
+		if subj == "" {
+			subj = "Government Scheme"
+		}
+		return LocalizeNativeFraming(l, "", "", subj, replyHi, replyEn, replyEn, nil, nil)
 	}
 }

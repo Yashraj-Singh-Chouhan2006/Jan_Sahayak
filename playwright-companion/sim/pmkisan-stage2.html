@@ -1,0 +1,928 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>PM-KISAN Stage 2 Post-OTP Registration — LOCAL SIMULATION</title>
+    <style>
+      :root {
+        --bg: #f1f5f9;
+        --card: #ffffff;
+        --border: #cbd5e1;
+        --ink: #0f172a;
+        --muted: #475569;
+        --brand: #15803d;
+        --warn-bg: #fef2f2;
+        --warn-border: #dc2626;
+        --amber-bg: #fffbeb;
+        --amber-border: #d97706;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+        background: var(--bg);
+        color: var(--ink);
+        line-height: 1.45;
+      }
+      .sim-banner {
+        background: #991b1b;
+        color: #ffffff;
+        padding: 10px 18px;
+        font-size: 13px;
+        font-weight: 700;
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        border-bottom: 3px solid #f59e0b;
+      }
+      .sim-banner-controls {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .sim-pill {
+        background: rgba(255, 255, 255, 0.16);
+        padding: 3px 10px;
+        border-radius: 999px;
+        font-size: 12px;
+      }
+      .sim-btn {
+        border: 1px solid rgba(255, 255, 255, 0.45);
+        background: rgba(15, 23, 42, 0.35);
+        color: #fff;
+        padding: 4px 10px;
+        border-radius: 6px;
+        font-size: 11.5px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .sim-btn:hover { background: rgba(15, 23, 42, 0.6); }
+      .portal-header {
+        background: linear-gradient(90deg, #166534, #14532d);
+        color: #fff;
+        padding: 14px 24px;
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 12px;
+      }
+      .portal-header h1 {
+        margin: 0;
+        font-size: 18px;
+        letter-spacing: -0.01em;
+      }
+      .portal-header .sub {
+        font-size: 12px;
+        opacity: 0.9;
+      }
+      .container {
+        max-width: 1040px;
+        margin: 18px auto 40px;
+        padding: 0 16px;
+      }
+      .alert {
+        border-radius: 10px;
+        padding: 12px 14px;
+        margin-bottom: 14px;
+        font-size: 13px;
+        font-weight: 600;
+      }
+      .alert-error {
+        background: var(--warn-bg);
+        border: 1.5px solid var(--warn-border);
+        color: #991b1b;
+      }
+      .alert-warn {
+        background: var(--amber-bg);
+        border: 1.5px solid var(--amber-border);
+        color: #92400e;
+      }
+      .alert-ok {
+        background: #ecfdf5;
+        border: 1.5px solid #059669;
+        color: #065f46;
+      }
+      .card {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 16px 18px;
+        margin-bottom: 16px;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+      }
+      .card h2 {
+        margin: 0 0 12px;
+        font-size: 15px;
+        color: #14532d;
+        border-bottom: 1px solid #e2e8f0;
+        padding-bottom: 6px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+        gap: 14px;
+      }
+      .form-group {
+        display: flex;
+        flex-direction: column;
+        gap: 5px;
+      }
+      .form-group label,
+      .control-label {
+        font-size: 12.5px;
+        font-weight: 700;
+        color: #1e293b;
+      }
+      .req { color: #dc2626; }
+      input[type="text"],
+      input[type="date"],
+      input[type="number"],
+      select,
+      input[type="file"] {
+        width: 100%;
+        padding: 8px 10px;
+        border: 1px solid #94a3b8;
+        border-radius: 7px;
+        font-size: 13px;
+        background: #ffffff;
+        color: #0f172a;
+      }
+      input[aria-invalid="true"],
+      select[aria-invalid="true"] {
+        border-color: #dc2626;
+        background: #fef2f2;
+      }
+      input:disabled,
+      select:disabled {
+        background: #f1f5f9;
+        color: #64748b;
+        cursor: not-allowed;
+      }
+      .radio-row {
+        display: flex;
+        gap: 16px;
+        align-items: center;
+        padding: 6px 0;
+      }
+      .radio-row label {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        font-weight: 600;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      .field-error {
+        font-size: 11.5px;
+        color: #b91c1c;
+        font-weight: 600;
+        min-height: 16px;
+      }
+      .upload-status {
+        font-size: 12px;
+        padding: 7px 10px;
+        border-radius: 7px;
+        background: #f8fafc;
+        border: 1px solid #cbd5e1;
+        color: #334155;
+        font-weight: 600;
+      }
+      .upload-status.ok {
+        background: #ecfdf5;
+        border-color: #10b981;
+        color: #065f46;
+      }
+      .upload-status.err {
+        background: #fef2f2;
+        border-color: #ef4444;
+        color: #991b1b;
+      }
+      .hidden { display: none !important; }
+      .review-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12.5px;
+        margin-top: 8px;
+      }
+      .review-table th,
+      .review-table td {
+        text-align: left;
+        padding: 6px 8px;
+        border-bottom: 1px solid #e2e8f0;
+      }
+      .review-table th {
+        width: 34%;
+        color: #475569;
+        font-weight: 600;
+      }
+      .gate-box {
+        background: #fffbeb;
+        border: 1.5px solid #d97706;
+        border-radius: 10px;
+        padding: 12px 14px;
+        margin-top: 12px;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-top: 14px;
+        align-items: center;
+      }
+      .btn-primary {
+        background: #15803d;
+        color: #ffffff;
+        border: none;
+        padding: 10px 18px;
+        border-radius: 8px;
+        font-size: 13.5px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .btn-primary:disabled {
+        background: #94a3b8;
+        cursor: not-allowed;
+      }
+      .btn-secondary {
+        background: #e2e8f0;
+        color: #0f172a;
+        border: none;
+        padding: 9px 14px;
+        border-radius: 8px;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      #acknowledgementBox {
+        border: 2px solid #059669;
+        background: #ecfdf5;
+        border-radius: 14px;
+        padding: 20px;
+      }
+      .spinner-tag {
+        font-size: 11.5px;
+        font-weight: 600;
+        color: #0369a1;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="sim-banner" role="region" aria-label="Local Simulation Notice">
+      <div>
+        ⚠️ LOCAL PM-KISAN STAGE 2 SIMULATION — NOT GOVERNMENT PORTAL (Test Harness Only)
+      </div>
+      <div class="sim-banner-controls">
+        <span class="sim-pill" id="sessionTimerBadge">Session Active: <strong id="sessionCountdown">10:00</strong></span>
+        <button type="button" class="sim-btn" id="btnTriggerSessionExpire">Simulate Session Expire</button>
+        <button type="button" class="sim-btn" id="btnResetSim">Reset Simulation</button>
+      </div>
+    </div>
+
+    <header class="portal-header">
+      <div>
+        <h1>PM-KISAN Samman Nidhi — Stage 2 Farmer Registration (Simulated Post-OTP)</h1>
+        <div class="sub">
+          Authenticated OTP Gate Simulated • Farmer Verified State Active • Local Verification Environment
+        </div>
+      </div>
+      <div class="sim-pill" style="background: rgba(255, 255, 255, 0.14)">
+        Aadhaar Gate (Verified Human Token): <strong>XXXX-XXXX-0011</strong>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Simulated WebForms viewstate / panel markers ONLY for non-auth inspection -->
+      <div id="ContentPlaceHolder1_Panel1" class="hidden" aria-hidden="true"></div>
+
+      <div id="ContentPlaceHolder1_lblSessionError" class="alert alert-error hidden" role="alert"></div>
+      <div id="ContentPlaceHolder1_lblErrormsg" class="alert alert-error hidden" role="alert"></div>
+      <div id="missingFieldsWarning" class="alert alert-warn hidden" role="status"></div>
+
+      <form id="stage2FormContainer" data-session-expired="false" novalidate>
+        <!-- Section 1: Location Details -->
+        <section class="card" aria-labelledby="secLocationTitle">
+          <h2>
+            <span id="secLocationTitle">1. Location Details (Cascading Rural/Urban Hierarchy)</span>
+            <span id="cascadeSpinner" class="spinner-tag hidden">⏳ Loading dependent options...</span>
+          </h2>
+          <div class="grid">
+            <div class="form-group">
+              <label for="sim_state">State <span class="req">*</span></label>
+              <select id="sim_state" name="sim_state" required>
+                <option value="">-- Select State --</option>
+                <option value="MADHYA PRADESH">MADHYA PRADESH</option>
+                <option value="UTTAR PRADESH">UTTAR PRADESH</option>
+                <option value="MAHARASHTRA">MAHARASHTRA</option>
+                <option value="BIHAR">BIHAR</option>
+                <option value="RAJASTHAN">RAJASTHAN</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="sim_district">District <span class="req">*</span></label>
+              <select id="sim_district" name="sim_district" required>
+                <option value="">-- Select District --</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="sim_subdistrict">Sub-District <span class="req">*</span></label>
+              <select id="sim_subdistrict" name="sim_subdistrict" required>
+                <option value="">-- Select Sub-District --</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="sim_block">Block <span class="req">*</span></label>
+              <select id="sim_block" name="sim_block" required>
+                <option value="">-- Select Block --</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="sim_village">Village <span class="req">*</span></label>
+              <select id="sim_village" name="sim_village" required>
+                <option value="">-- Select Village --</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 2: Farmer Details -->
+        <section class="card" aria-labelledby="secFarmerTitle">
+          <h2><span id="secFarmerTitle">2. Farmer Personal Details</span></h2>
+          <div class="grid">
+            <div class="form-group">
+              <label for="sim_farmer_name">Applicant Name <span class="req">*</span></label>
+              <input id="sim_farmer_name" name="sim_farmer_name" type="text" placeholder="Full Name as per Land Record" required />
+            </div>
+            <div class="form-group">
+              <label for="sim_father_name">Father's / Mother's / Spouse's Name <span class="req">*</span></label>
+              <input id="sim_father_name" name="sim_father_name" type="text" placeholder="Guardian Name" required />
+            </div>
+            <div class="form-group">
+              <label for="sim_dob">Date of Birth <span class="req">*</span></label>
+              <input id="sim_dob" name="sim_dob" type="date" required />
+            </div>
+            <div class="form-group">
+              <label for="sim_gender">Gender <span class="req">*</span></label>
+              <select id="sim_gender" name="sim_gender" required>
+                <option value="">-- Select Gender --</option>
+                <option value="Male">Male</option>
+                <option value="Female">Female</option>
+                <option value="Other">Other</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="sim_category">Category <span class="req">*</span></label>
+              <select id="sim_category" name="sim_category" required>
+                <option value="">-- Select Category --</option>
+                <option value="General">General</option>
+                <option value="SC">SC</option>
+                <option value="ST">ST</option>
+                <option value="OBC">OBC</option>
+              </select>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 3: Bank Details -->
+        <section class="card" aria-labelledby="secBankTitle">
+          <h2><span id="secBankTitle">3. Bank Account Details (DBT Enabled)</span></h2>
+          <div class="grid">
+            <div class="form-group">
+              <label for="sim_bank_name">Bank Name <span class="req">*</span></label>
+              <select id="sim_bank_name" name="sim_bank_name" required>
+                <option value="">-- Select Bank --</option>
+                <option value="State Bank of India">State Bank of India</option>
+                <option value="Punjab National Bank">Punjab National Bank</option>
+                <option value="Bank of Baroda">Bank of Baroda</option>
+                <option value="HDFC Bank">HDFC Bank</option>
+                <option value="Canara Bank">Canara Bank</option>
+                <option value="Union Bank of India">Union Bank of India</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label for="sim_ifsc">IFSC Code <span class="req">*</span></label>
+              <input id="sim_ifsc" name="sim_ifsc" type="text" placeholder="e.g. SBIN0001234" required />
+              <div id="err_sim_ifsc" class="field-error"></div>
+            </div>
+            <div class="form-group">
+              <label for="sim_account_no">Bank Account Number <span class="req">*</span></label>
+              <input id="sim_account_no" name="sim_account_no" type="text" placeholder="9 to 18 digit account number" required />
+              <div id="err_sim_account_no" class="field-error"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 4: Land Details -->
+        <section class="card" aria-labelledby="secLandTitle">
+          <h2><span id="secLandTitle">4. Agricultural Land Holding Details</span></h2>
+          <div class="grid">
+            <div class="form-group">
+              <span class="control-label">Land Ownership <span class="req">*</span></span>
+              <div class="radio-row" role="radiogroup" aria-label="Land Ownership">
+                <label><input type="radio" id="sim_ownership_single" name="sim_ownership" value="Single" /> Single</label>
+                <label><input type="radio" id="sim_ownership_joint" name="sim_ownership" value="Joint" /> Joint</label>
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="sim_khasra_no">Survey / Khasra No. <span class="req">*</span></label>
+              <input id="sim_khasra_no" name="sim_khasra_no" type="text" placeholder="e.g. KH-204/3" required />
+            </div>
+            <div class="form-group">
+              <label for="sim_land_area">Land Area (Hectares) <span class="req">*</span></label>
+              <input id="sim_land_area" name="sim_land_area" type="number" step="0.01" placeholder="e.g. 1.25" required />
+              <div id="err_sim_land_area" class="field-error"></div>
+            </div>
+          </div>
+
+          <div id="conditionalCoOwnerGroup" class="grid hidden" style="margin-top: 12px; padding-top: 12px; border-top: 1px dashed #cbd5e1">
+            <div class="form-group">
+              <label for="sim_co_owner">Co-Owner Name(s) <span class="req">*</span></label>
+              <input id="sim_co_owner" name="sim_co_owner" type="text" placeholder="Required when Land Ownership is Joint" />
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 5: Documents Upload -->
+        <section class="card" aria-labelledby="secDocsTitle">
+          <h2><span id="secDocsTitle">5. Land Record Supporting Document</span></h2>
+          <div class="grid">
+            <div class="form-group">
+              <label for="sim_land_doc">Upload Land Record (Khatoni / RoR — PDF/JPG/PNG, max 500 KB) <span class="req">*</span></label>
+              <input id="sim_land_doc" name="sim_land_doc" type="file" accept=".pdf,.jpg,.jpeg,.png" />
+            </div>
+            <div class="form-group" style="justify-content: flex-end">
+              <span class="control-label">Upload Status</span>
+              <div id="landDocStatus" class="upload-status">Pending Upload (.pdf, .jpg, .jpeg, .png &le; 500 KB)</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Section 6: Final Review & Manual Declaration -->
+        <section class="card" aria-labelledby="secReviewTitle">
+          <h2>
+            <span id="secReviewTitle">6. Final Review &amp; Citizen Self-Declaration</span>
+            <button type="button" class="btn-secondary" id="btnRefreshReview">Refresh Review Summary</button>
+          </h2>
+          <div id="finalReviewSummary">
+            <table class="review-table" aria-label="Final Application Review Summary">
+              <tbody id="reviewTableBody"></tbody>
+            </table>
+          </div>
+
+          <div class="gate-box">
+            <label for="chkFinalSelfDeclaration" style="display: flex; gap: 8px; align-items: flex-start; font-size: 13px; font-weight: 700; cursor: pointer">
+              <input type="checkbox" id="chkFinalSelfDeclaration" name="chkFinalSelfDeclaration" />
+              <span>
+                Self-Declaration &amp; Consent (Human Verification Required): I verify all simulated fields above are accurate and take responsibility for final submission.
+              </span>
+            </label>
+          </div>
+
+          <div class="actions">
+            <button type="submit" id="btnSimSubmit" class="btn-primary">Submit Stage 2 Registration (Simulation)</button>
+            <span id="submitHint" style="font-size: 12px; color: #475569">
+              Requires Self-Declaration check, valid inputs, and valid uploaded land record.
+            </span>
+          </div>
+        </section>
+      </form>
+
+      <section id="acknowledgementBox" class="hidden" data-acknowledgement="true" aria-live="polite">
+        <div style="font-size: 12px; font-weight: 800; color: #991b1b; margin-bottom: 6px">
+          ⚠️ LOCAL SIMULATION ONLY — NOT SUBMITTED TO GOVERNMENT PORTAL
+        </div>
+        <h2 style="margin: 0 0 8px; color: #065f46">Simulated Stage 2 Submission Recorded</h2>
+        <p style="margin: 4px 0">
+          Simulated Registration Reference No: <strong id="simAckRef">-</strong>
+        </p>
+        <p style="margin: 4px 0; font-size: 13px" id="simAckDetails"></p>
+      </section>
+    </main>
+
+    <script>
+      (() => {
+        const CASCADE = {
+          "MADHYA PRADESH": {
+            Sehore: {
+              Ichhawar: {
+                "Ichhawar Block": ["Kheri", "Bilkisganj", "Lasudiya"],
+                Semri: ["Semri Kalan", "Bordi"],
+              },
+              Ashta: {
+                "Ashta Block": ["Kothri", "Maina", "Siddikganj"],
+              },
+            },
+            Bhopal: {
+              Huzur: {
+                Phanda: ["Bairagarh", "Ratibad"],
+              },
+              Berasia: {
+                Berasia: ["Gunga", "Nazeerabad"],
+              },
+            },
+          },
+          "UTTAR PRADESH": {
+            Lucknow: {
+              Malihabad: {
+                "Malihabad Block": ["Kakori", "Ahmamau", "Rahimabad"],
+              },
+              Mohanlalganj: {
+                "Mohanlalganj Block": ["Gosainganj", "Nagram"],
+              },
+            },
+            Varanasi: {
+              Sadar: {
+                Kashi: ["Chiraigaon", "Harhua"],
+              },
+            },
+          },
+          MAHARASHTRA: {
+            Pune: {
+              Haveli: {
+                Haveli: ["Uruli Kanchan", "Wagholi"],
+              },
+            },
+          },
+          BIHAR: {
+            Patna: {
+              Danapur: {
+                Danapur: ["Bihta", "Maner"],
+              },
+            },
+          },
+          RAJASTHAN: {
+            Jaipur: {
+              Amber: {
+                Jalsu: ["Chomu", "Rampura"],
+              },
+            },
+          },
+        };
+
+        const els = {
+          form: document.getElementById("stage2FormContainer"),
+          ackBox: document.getElementById("acknowledgementBox"),
+          ackRef: document.getElementById("simAckRef"),
+          ackDetails: document.getElementById("simAckDetails"),
+          sessionErr: document.getElementById("ContentPlaceHolder1_lblSessionError"),
+          portalErr: document.getElementById("ContentPlaceHolder1_lblErrormsg"),
+          missingWarn: document.getElementById("missingFieldsWarning"),
+          spinner: document.getElementById("cascadeSpinner"),
+          state: document.getElementById("sim_state"),
+          district: document.getElementById("sim_district"),
+          subDistrict: document.getElementById("sim_subdistrict"),
+          block: document.getElementById("sim_block"),
+          village: document.getElementById("sim_village"),
+          name: document.getElementById("sim_farmer_name"),
+          father: document.getElementById("sim_father_name"),
+          dob: document.getElementById("sim_dob"),
+          gender: document.getElementById("sim_gender"),
+          category: document.getElementById("sim_category"),
+          bank: document.getElementById("sim_bank_name"),
+          ifsc: document.getElementById("sim_ifsc"),
+          account: document.getElementById("sim_account_no"),
+          khasra: document.getElementById("sim_khasra_no"),
+          landArea: document.getElementById("sim_land_area"),
+          coOwnerGroup: document.getElementById("conditionalCoOwnerGroup"),
+          coOwner: document.getElementById("sim_co_owner"),
+          docInput: document.getElementById("sim_land_doc"),
+          docStatus: document.getElementById("landDocStatus"),
+          declaration: document.getElementById("chkFinalSelfDeclaration"),
+          submitBtn: document.getElementById("btnSimSubmit"),
+          reviewBody: document.getElementById("reviewTableBody"),
+          countdown: document.getElementById("sessionCountdown"),
+        };
+
+        let uploadedDocState = { valid: false, name: "", reason: "Pending Upload" };
+        let remainingSeconds = 600;
+        let cascadeSeq = 0;
+
+        function setOptions(selectEl, placeholder, items) {
+          selectEl.innerHTML = "";
+          const def = document.createElement("option");
+          def.value = "";
+          def.textContent = placeholder;
+          selectEl.appendChild(def);
+          for (const item of items) {
+            const opt = document.createElement("option");
+            opt.value = item;
+            opt.textContent = item;
+            selectEl.appendChild(opt);
+          }
+        }
+
+        function scheduleCascade(fn) {
+          cascadeSeq += 1;
+          const seq = cascadeSeq;
+          els.spinner.classList.remove("hidden");
+          window.setTimeout(() => {
+            if (seq === cascadeSeq) {
+              els.spinner.classList.add("hidden");
+            }
+            fn();
+            refreshReviewAndValidation();
+          }, 120);
+        }
+
+        els.state.addEventListener("change", () => {
+          const st = els.state.value;
+          setOptions(els.district, "-- Select District --", []);
+          setOptions(els.subDistrict, "-- Select Sub-District --", []);
+          setOptions(els.block, "-- Select Block --", []);
+          setOptions(els.village, "-- Select Village --", []);
+          scheduleCascade(() => {
+            const dists = st && CASCADE[st] ? Object.keys(CASCADE[st]) : [];
+            setOptions(els.district, "-- Select District --", dists);
+          });
+        });
+
+        els.district.addEventListener("change", () => {
+          const st = els.state.value;
+          const dt = els.district.value;
+          setOptions(els.subDistrict, "-- Select Sub-District --", []);
+          setOptions(els.block, "-- Select Block --", []);
+          setOptions(els.village, "-- Select Village --", []);
+          scheduleCascade(() => {
+            const subs = st && dt && CASCADE[st]?.[dt] ? Object.keys(CASCADE[st][dt]) : [];
+            setOptions(els.subDistrict, "-- Select Sub-District --", subs);
+          });
+        });
+
+        els.subDistrict.addEventListener("change", () => {
+          const st = els.state.value;
+          const dt = els.district.value;
+          const sd = els.subDistrict.value;
+          setOptions(els.block, "-- Select Block --", []);
+          setOptions(els.village, "-- Select Village --", []);
+          scheduleCascade(() => {
+            const blks = st && dt && sd && CASCADE[st]?.[dt]?.[sd] ? Object.keys(CASCADE[st][dt][sd]) : [];
+            setOptions(els.block, "-- Select Block --", blks);
+          });
+        });
+
+        els.block.addEventListener("change", () => {
+          const st = els.state.value;
+          const dt = els.district.value;
+          const sd = els.subDistrict.value;
+          const bl = els.block.value;
+          setOptions(els.village, "-- Select Village --", []);
+          scheduleCascade(() => {
+            const vils = st && dt && sd && bl && CASCADE[st]?.[dt]?.[sd]?.[bl] ? CASCADE[st][dt][sd][bl] : [];
+            setOptions(els.village, "-- Select Village --", vils);
+          });
+        });
+
+        document.querySelectorAll('input[name="sim_ownership"]').forEach((radio) => {
+          radio.addEventListener("change", () => {
+            const checked = document.querySelector('input[name="sim_ownership"]:checked');
+            if (checked && checked.value === "Joint") {
+              els.coOwnerGroup.classList.remove("hidden");
+            } else {
+              els.coOwnerGroup.classList.add("hidden");
+              els.coOwner.value = "";
+            }
+            refreshReviewAndValidation();
+          });
+        });
+
+        els.docInput.addEventListener("change", () => {
+          const file = els.docInput.files && els.docInput.files[0];
+          if (!file) {
+            uploadedDocState = { valid: false, name: "", reason: "Pending Upload" };
+            els.docStatus.className = "upload-status";
+            els.docStatus.removeAttribute("data-validation-error");
+            els.docStatus.textContent = "Pending Upload (.pdf, .jpg, .jpeg, .png <= 500 KB)";
+            refreshReviewAndValidation();
+            return;
+          }
+          const extOk = /\.(pdf|jpe?g|png)$/i.test(file.name);
+          const sizeOk = file.size > 0 && file.size <= 500 * 1024;
+          if (!extOk) {
+            uploadedDocState = {
+              valid: false,
+              name: file.name,
+              reason: `Invalid document file type for "${file.name}". Only PDF, JPG, JPEG, or PNG allowed.`,
+            };
+            els.docStatus.className = "upload-status err";
+            els.docStatus.setAttribute("data-validation-error", "true");
+            els.docStatus.textContent = `Rejected: ${uploadedDocState.reason}`;
+          } else if (!sizeOk) {
+            const kb = Math.round(file.size / 1024);
+            uploadedDocState = {
+              valid: false,
+              name: file.name,
+              reason: `File "${file.name}" (${kb} KB) exceeds maximum allowed size of 500 KB.`,
+            };
+            els.docStatus.className = "upload-status err";
+            els.docStatus.setAttribute("data-validation-error", "true");
+            els.docStatus.textContent = `Rejected: ${uploadedDocState.reason}`;
+          } else {
+            const kb = Math.max(1, Math.round(file.size / 1024));
+            uploadedDocState = { valid: true, name: file.name, reason: `Verified Ready (${kb} KB)` };
+            els.docStatus.className = "upload-status ok";
+            els.docStatus.removeAttribute("data-validation-error");
+            els.docStatus.textContent = `Uploaded & Validated: ${file.name} (${kb} KB)`;
+          }
+          refreshReviewAndValidation();
+        });
+
+        function collectValidationState() {
+          const errors = [];
+          const missing = [];
+
+          const ifsc = els.ifsc.value.trim();
+          const errIfscEl = document.getElementById("err_sim_ifsc");
+          if (ifsc && !/^[A-Z]{4}0[A-Z0-9]{6}$/i.test(ifsc)) {
+            const msg = "Invalid IFSC format (expected 4 letters + 0 + 6 alphanumeric, e.g. SBIN0001234).";
+            errors.push(msg);
+            els.ifsc.setAttribute("aria-invalid", "true");
+            errIfscEl.textContent = msg;
+          } else {
+            els.ifsc.removeAttribute("aria-invalid");
+            errIfscEl.textContent = "";
+          }
+
+          const acct = els.account.value.trim();
+          const errAcctEl = document.getElementById("err_sim_account_no");
+          if (acct && !/^\d{9,18}$/.test(acct)) {
+            const msg = "Invalid Bank Account Number (must be 9 to 18 digits).";
+            errors.push(msg);
+            els.account.setAttribute("aria-invalid", "true");
+            errAcctEl.textContent = msg;
+          } else {
+            els.account.removeAttribute("aria-invalid");
+            errAcctEl.textContent = "";
+          }
+
+          const areaRaw = els.landArea.value.trim();
+          const errAreaEl = document.getElementById("err_sim_land_area");
+          if (areaRaw) {
+            const num = Number(areaRaw);
+            if (!Number.isFinite(num) || num <= 0 || num > 50) {
+              const msg = "Land Area (Hectares) must be greater than 0 and <= 50 ha.";
+              errors.push(msg);
+              els.landArea.setAttribute("aria-invalid", "true");
+              errAreaEl.textContent = msg;
+            } else {
+              els.landArea.removeAttribute("aria-invalid");
+              errAreaEl.textContent = "";
+            }
+          } else {
+            els.landArea.removeAttribute("aria-invalid");
+            errAreaEl.textContent = "";
+          }
+
+          if (!uploadedDocState.valid && uploadedDocState.name) {
+            errors.push(uploadedDocState.reason);
+          }
+
+          const ownership = document.querySelector('input[name="sim_ownership"]:checked')?.value || "";
+          const requiredPairs = [
+            ["State", els.state.value],
+            ["District", els.district.value],
+            ["Sub-District", els.subDistrict.value],
+            ["Block", els.block.value],
+            ["Village", els.village.value],
+            ["Applicant Name", els.name.value.trim()],
+            ["Father's / Mother's Name", els.father.value.trim()],
+            ["Date of Birth", els.dob.value],
+            ["Gender", els.gender.value],
+            ["Category", els.category.value],
+            ["Bank Name", els.bank.value],
+            ["IFSC Code", ifsc],
+            ["Bank Account Number", acct],
+            ["Land Ownership", ownership],
+            ["Survey / Khasra No.", els.khasra.value.trim()],
+            ["Land Area (Hectares)", areaRaw],
+          ];
+          if (ownership === "Joint") {
+            requiredPairs.push(["Co-Owner Name(s)", els.coOwner.value.trim()]);
+          }
+          for (const [label, val] of requiredPairs) {
+            if (!val) missing.push(label);
+          }
+          if (!uploadedDocState.valid && !uploadedDocState.name) {
+            missing.push("Land Record Document Upload");
+          }
+
+          return { errors, missing, ownership };
+        }
+
+        function refreshReviewAndValidation() {
+          const { errors, missing, ownership } = collectValidationState();
+
+          if (errors.length > 0) {
+            els.portalErr.classList.remove("hidden");
+            els.portalErr.setAttribute("data-validation-error", "true");
+            els.portalErr.textContent = `Portal Validation Error: ${errors.join(" | ")}`;
+          } else {
+            els.portalErr.classList.add("hidden");
+            els.portalErr.removeAttribute("data-validation-error");
+            els.portalErr.textContent = "";
+          }
+
+          if (missing.length > 0) {
+            els.missingWarn.classList.remove("hidden");
+            els.missingWarn.textContent = `Missing Required Information (${missing.length}): ${missing.join(", ")}`;
+          } else {
+            els.missingWarn.classList.add("hidden");
+            els.missingWarn.textContent = "";
+          }
+
+          const rows = [
+            ["Location", [els.state.value, els.district.value, els.subDistrict.value, els.block.value, els.village.value].filter(Boolean).join(" / ") || "Incomplete"],
+            ["Applicant / Guardian", `${els.name.value.trim() || "-"} (C/O ${els.father.value.trim() || "-"})`],
+            ["DOB / Gender / Category", `${els.dob.value || "-"} • ${els.gender.value || "-"} • ${els.category.value || "-"}`],
+            ["Bank / IFSC / Account", `${els.bank.value || "-"} • ${els.ifsc.value.trim() || "-"} • ${els.account.value.trim() || "-"}`],
+            ["Land Ownership / Khasra / Area", `${ownership || "-"} • ${els.khasra.value.trim() || "-"} • ${els.landArea.value.trim() || "-"} ha${ownership === "Joint" ? ` (Co-Owners: ${els.coOwner.value.trim() || "Missing"})` : ""}`],
+            ["Uploaded Document", uploadedDocState.name ? `${uploadedDocState.name} — ${uploadedDocState.reason}` : "Not uploaded"],
+          ];
+          els.reviewBody.innerHTML = rows
+            .map(([k, v]) => `<tr><th>${k}</th><td>${v.replace(/[<>&]/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;" }[c]))}</td></tr>`)
+            .join("");
+        }
+
+        function expireSession() {
+          els.form.setAttribute("data-session-expired", "true");
+          els.sessionErr.classList.remove("hidden");
+          els.sessionErr.setAttribute("data-validation-error", "true");
+          els.sessionErr.textContent =
+            "SESSION_EXPIRED: Your simulated Stage 2 authentication session has expired. Please restart OTP verification.";
+          for (const ctrl of els.form.querySelectorAll("input, select, button")) {
+            ctrl.disabled = true;
+          }
+          els.countdown.textContent = "EXPIRED";
+        }
+
+        function resetSimulation() {
+          window.location.href = window.location.pathname;
+        }
+
+        els.form.addEventListener("input", refreshReviewAndValidation);
+        els.form.addEventListener("change", refreshReviewAndValidation);
+        document.getElementById("btnRefreshReview").addEventListener("click", refreshReviewAndValidation);
+        document.getElementById("btnTriggerSessionExpire").addEventListener("click", expireSession);
+        document.getElementById("btnResetSim").addEventListener("click", resetSimulation);
+
+        els.form.addEventListener("submit", (e) => {
+          e.preventDefault();
+          if (els.form.getAttribute("data-session-expired") === "true") {
+            expireSession();
+            return;
+          }
+          const { errors, missing } = collectValidationState();
+          refreshReviewAndValidation();
+
+          if (errors.length > 0 || missing.length > 0) {
+            els.portalErr.classList.remove("hidden");
+            els.portalErr.setAttribute("data-validation-error", "true");
+            els.portalErr.textContent =
+              errors[0] || `Cannot submit: Missing required fields (${missing.join(", ")}).`;
+            return;
+          }
+          if (!els.declaration.checked) {
+            els.portalErr.classList.remove("hidden");
+            els.portalErr.setAttribute("data-validation-error", "true");
+            els.portalErr.textContent =
+              "Manual Citizen Consent Required: Please review all fields and check the Self-Declaration checkbox yourself.";
+            return;
+          }
+
+          const refSuffix = String(Math.floor(100000 + Math.random() * 900000));
+          const simRef = `SIMULATED-REF-2026-${refSuffix}`;
+          els.form.classList.add("hidden");
+          els.ackBox.classList.remove("hidden");
+          els.ackRef.textContent = simRef;
+          els.ackDetails.textContent = `Simulated submission saved locally at ${new Date().toISOString()} for ${els.name.value.trim()} (${els.district.value}, ${els.state.value}). Use ${simRef} ONLY for JanSahayak testing.`;
+        });
+
+        window.setInterval(() => {
+          if (els.form.getAttribute("data-session-expired") === "true") return;
+          remainingSeconds = Math.max(0, remainingSeconds - 1);
+          const m = String(Math.floor(remainingSeconds / 60)).padStart(2, "0");
+          const s = String(remainingSeconds % 60).padStart(2, "0");
+          els.countdown.textContent = `${m}:${s}`;
+          if (remainingSeconds === 0) expireSession();
+        }, 1000);
+
+        const params = new URLSearchParams(window.location.search);
+        const initState = (params.get("state") || "MADHYA PRADESH").toUpperCase();
+        if (CASCADE[initState]) {
+          els.state.value = initState;
+          setOptions(els.district, "-- Select District --", Object.keys(CASCADE[initState]));
+        }
+        if (params.get("expired") === "1") {
+          expireSession();
+        }
+        refreshReviewAndValidation();
+      })();
+    </script>
+  </body>
+</html>

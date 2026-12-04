@@ -178,9 +178,16 @@ func NewDefaultRegistry() *Registry {
 				},
 				{
 					InternalField:        "applicant_name",
-					PortalLabelHints:     []string{"Farmer Name", "Name of Farmer"},
+					PortalLabelHints:     []string{"Applicant Name", "Farmer Name", "Name of Farmer"},
 					VerifiedDOMSelectors: []string{},
 					InputType:            "text",
+					PortalStep:           "step2_post_otp_form",
+				},
+				{
+					InternalField:        "dob",
+					PortalLabelHints:     []string{"Date of Birth", "DOB", "Birth Date"},
+					VerifiedDOMSelectors: []string{},
+					InputType:            "date",
 					PortalStep:           "step2_post_otp_form",
 				},
 				{
@@ -199,7 +206,7 @@ func NewDefaultRegistry() *Registry {
 				},
 				{
 					InternalField:        "father_or_spouse_name",
-					PortalLabelHints:     []string{"Father", "Husband Name", "Father/Mother/Husband Name"},
+					PortalLabelHints:     []string{"Father's / Mother's / Spouse's Name", "Father", "Husband Name", "Father/Mother/Husband Name"},
 					VerifiedDOMSelectors: []string{},
 					InputType:            "text",
 					PortalStep:           "step2_post_otp_form",
@@ -234,15 +241,23 @@ func NewDefaultRegistry() *Registry {
 					PortalStep:           "step2_post_otp_form",
 				},
 				{
+					InternalField:        "co_owner_name",
+					PortalLabelHints:     []string{"Co-Owner Name(s)", "Co-Owner Name", "Joint Holder Name"},
+					VerifiedDOMSelectors: []string{},
+					InputType:            "text",
+					DependsOn:            "ownership_type",
+					PortalStep:           "step2_post_otp_form",
+				},
+				{
 					InternalField:        "khasra_number",
-					PortalLabelHints:     []string{"Survey/Khata No", "Khasra No", "Dag No"},
+					PortalLabelHints:     []string{"Survey / Khasra No.", "Survey/Khata No", "Khasra No", "Dag No"},
 					VerifiedDOMSelectors: []string{},
 					InputType:            "text",
 					PortalStep:           "step2_post_otp_form",
 				},
 				{
 					InternalField:        "land_area_hectares",
-					PortalLabelHints:     []string{"Area", "Area (in Hectare)"},
+					PortalLabelHints:     []string{"Land Area (Hectares)", "Land Area", "Area", "Area (in Hectare)"},
 					VerifiedDOMSelectors: []string{},
 					InputType:            "number",
 					PortalStep:           "step2_post_otp_form",

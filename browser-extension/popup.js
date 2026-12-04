@@ -5,6 +5,7 @@ const planInput = document.getElementById("planInput");
 const fillBtn = document.getElementById("fillBtn");
 const scanAckBtn = document.getElementById("scanAckBtn");
 const clearBtn = document.getElementById("clearBtn");
+const allowOverwriteChk = document.getElementById("allowOverwriteChk");
 const output = document.getElementById("output");
 
 let loadedPlan = null;
@@ -40,16 +41,26 @@ async function initPopup() {
     const inspect = await ensureContentScriptAndSend({ type: "JANSAHAYAK_INSPECT_PAGE" });
     if (inspect?.stage) {
       const supported = Boolean(inspect.stage.is_registration_page);
+      const simBadge = inspect.stage.is_local_simulation
+        ? `<div style="color:#991b1b;font-weight:700;font-size:11px;margin-top:2px;">⚠️ LOCAL SIMULATION — NOT GOVERNMENT PORTAL</div>`
+        : "";
+      const expBadge = inspect.stage.session_expired
+        ? `<div style="color:#b91c1c;font-weight:700;font-size:11px;margin-top:2px;">SESSION EXPIRED — Autofill Disabled</div>`
+        : "";
       stageCard.innerHTML = `<strong>Page:</strong> ${inspect.stage.stage_label}<br/><span style="color:${supported ? "#15803d" : "#b91c1c"};font-size:11px;">${
         supported
           ? inspect.stage.is_pmkisan
             ? "Verified Official PM-KISAN Registration Page"
-            : "Controlled Local Portal Tab"
-          : "Unsupported page — open https://pmkisan.gov.in/RegistrationFormupdated.aspx"
-      }</span>`;
-      if (!supported) {
+            : inspect.stage.is_local_simulation
+              ? "Local PM-KISAN Stage 2 Simulation Harness"
+              : "Controlled Local Portal Tab"
+          : "Unsupported page — open https://pmkisan.gov.in/RegistrationFormupdated.aspx or local Stage 2 simulation"
+      }</span>${simBadge}${expBadge}`;
+      if (!supported || inspect.stage.session_expired) {
         fillBtn.disabled = true;
-        output.textContent = "Navigate to https://pmkisan.gov.in/RegistrationFormupdated.aspx to fill fields.";
+        output.textContent = inspect.stage.session_expired
+          ? "SESSION_EXPIRED detected on portal. Reset or re-authenticate before autofilling."
+          : "Navigate to https://pmkisan.gov.in/RegistrationFormupdated.aspx or local Stage 2 simulation.";
       }
     }
   } catch (err) {
@@ -77,7 +88,11 @@ fillBtn.addEventListener("click", async () => {
       return;
     }
     output.textContent = "Authorizing and populating non-sensitive verified controls...";
-    const res = await ensureContentScriptAndSend({ type: "JANSAHAYAK_FILL", plan });
+    const res = await ensureContentScriptAndSend({
+      type: "JANSAHAYAK_FILL",
+      plan,
+      allow_overwrite: Boolean(allowOverwriteChk?.checked),
+    });
     output.textContent = JSON.stringify(res, null, 2);
   } catch (err) {
     output.textContent = `Error: ${err.message || err}`;

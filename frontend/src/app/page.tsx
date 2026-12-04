@@ -18,7 +18,7 @@ import {
   rankSchemes,
   toCanonicalDocType,
 } from "@/lib/schemeMatcher";
-import { type TTSState, pickBestVoice, splitSpeechChunks } from "@/lib/speechPlayer";
+import { type TTSState, inspectVoiceSupport, pickBestVoice, splitSpeechChunks } from "@/lib/speechPlayer";
 import type {
   AIStatusResponse,
   Application,
@@ -50,6 +50,7 @@ interface ChatTurn {
   intent?: string;
   matchedSchemes?: MatchedSchemeResult[];
   missingDocs?: MissingDocumentPrompt[];
+  followUpQuestions?: Array<{ field_key: string; question_hi: string; question_en: string; question_localized?: string; answer_type?: string }>;
 }
 
 const DEFAULT_PROFILE: CitizenProfile = {
@@ -66,6 +67,9 @@ const DEFAULT_PROFILE: CitizenProfile = {
   village: "Sehore",
   bankAccount: "",
 };
+
+const PMKISAN_STAGE2_SIM_URL =
+  process.env.NEXT_PUBLIC_PMKISAN_SIM_URL || "http://127.0.0.1:4173/pmkisan-stage2-sim.html";
 
 const QUICK_LANGUAGES = [
   { code: "hi-IN", label: "हिन्दी" },
@@ -174,8 +178,10 @@ export default function JanSahayakApp() {
   const [autoSpeak, setAutoSpeak] = useState(true);
   const [ttsState, setTtsState] = useState<TTSState>("idle");
   const [ttsMsgId, setTtsMsgId] = useState("");
+  const [voiceNotice, setVoiceNotice] = useState("");
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const speechSessionRef = useRef(0);
+  const speechPauseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
@@ -253,6 +259,10 @@ export default function JanSahayakApp() {
 
   const stopSpeech = useCallback(() => {
     speechSessionRef.current += 1;
+    if (speechPauseTimerRef.current) {
+      clearTimeout(speechPauseTimerRef.current);
+      speechPauseTimerRef.current = null;
+    }
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
@@ -262,15 +272,29 @@ export default function JanSahayakApp() {
 
   const playSpeech = useCallback(
     (msgId: string, rawText: string, targetLang = voiceLang) => {
-      if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+      if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+        setVoiceNotice("Speech playback is not supported in this browser; text answer shown below.");
+        return;
+      }
       const chunks = splitSpeechChunks(rawText);
       if (chunks.length === 0) return;
 
+      const availVoices = voices.length > 0 ? voices : window.speechSynthesis.getVoices();
+      const voiceCheck = inspectVoiceSupport(availVoices, targetLang);
+      if (!voiceCheck.supported && !targetLang.startsWith("en")) {
+        setVoiceNotice(voiceCheck.reason || `Browser voice unavailable for ${targetLang}.`);
+      } else {
+        setVoiceNotice("");
+      }
+
       const session = speechSessionRef.current + 1;
       speechSessionRef.current = session;
+      if (speechPauseTimerRef.current) {
+        clearTimeout(speechPauseTimerRef.current);
+        speechPauseTimerRef.current = null;
+      }
       window.speechSynthesis.cancel();
 
-      const availVoices = voices.length > 0 ? voices : window.speechSynthesis.getVoices();
       setTtsState("playing");
       setTtsMsgId(msgId);
 
@@ -291,8 +315,11 @@ export default function JanSahayakApp() {
           utt.lang = /[\u0900-\u0DFF]/.test(sentence) ? targetLang : "en-IN";
         }
         utt.rate = 0.96;
+        utt.pitch = 1.0;
         utt.onend = () => {
-          if (speechSessionRef.current === session) speakAt(idx + 1);
+          if (speechSessionRef.current === session) {
+            speechPauseTimerRef.current = setTimeout(() => speakAt(idx + 1), 160);
+          }
         };
         utt.onerror = () => {
           if (speechSessionRef.current === session) {
@@ -380,6 +407,9 @@ export default function JanSahayakApp() {
     },
     [authUser?.role, seedGreeting, voiceLang]
   );
+  const hydrateWorkspaceRef = useRef(hydrateCitizenWorkspace);
+  hydrateWorkspaceRef.current = hydrateCitizenWorkspace;
+  const bootStartedRef = useRef(false);
 
   const refreshActiveCitizen = useCallback(async () => {
     if (!activeCitizen) return;
@@ -400,8 +430,11 @@ export default function JanSahayakApp() {
     }
   }, [activeCitizen, authUser?.role]);
 
-  // ---------- Boot Check ----------
+  // ---------- Boot Check (Strictly Once On Mount; never re-run on language switches) ----------
   useEffect(() => {
+    if (bootStartedRef.current) return;
+    bootStartedRef.current = true;
+
     setUnauthorizedHandler(() => {
       setAuthToken("");
       setAuthUser(null);
@@ -428,7 +461,7 @@ export default function JanSahayakApp() {
             setCscDashboard(dash);
           }
           if (me.citizen) {
-            await hydrateCitizenWorkspace(me.citizen, role);
+            await hydrateWorkspaceRef.current(me.citizen, role);
           }
           setTab(role === "csc_operator" ? "kiosk" : "assistant");
         } catch {
@@ -438,7 +471,7 @@ export default function JanSahayakApp() {
       setSessionBooting(false);
     };
     void boot();
-  }, [hydrateCitizenWorkspace]);
+  }, []);
 
   // Load 2,066 MyScheme catalog lazily on Schemes tab or when resolving a matched scheme
   useEffect(() => {
@@ -589,6 +622,7 @@ export default function JanSahayakApp() {
         intent: res.intent,
         matchedSchemes: res.matched_schemes || [],
         missingDocs: res.missing_document_prompts || [],
+        followUpQuestions: res.follow_up_questions || [],
       };
       setMessages((prev) => [...prev, aiMsg]);
 
@@ -1029,7 +1063,7 @@ export default function JanSahayakApp() {
     }
   };
 
-  const handlePreparePortalAssist = async () => {
+  const handlePreparePortalAssist = async (overrideUrl?: string) => {
     if (!activeApp) return;
     const role: DemoRole = authUser?.role === "csc_operator" ? "csc_operator" : "citizen";
     setPortalBusy(true);
@@ -1047,7 +1081,9 @@ export default function JanSahayakApp() {
       setActiveApp(res.application);
       setPortalSessionPlan(res.session_plan);
       setPortalEntry(res.registry_entry);
+      const isSimLaunch = Boolean(overrideUrl);
       const targetPortalUrl =
+        overrideUrl ||
         res.registry_entry?.application_url ||
         res.registry_entry?.official_portal_url ||
         selectedSchemeInfo?.url ||
@@ -1079,13 +1115,17 @@ export default function JanSahayakApp() {
       }
 
       setPortalNotice(
-        extensionConnected
+        isSimLaunch
           ? isHi
-            ? "आधिकारिक पोर्टल खुल गया है और JanSahayak Co-Pilot एक्सटेंशन तैयार है — बिना JSON कॉपी किए फॉर्म भरें।"
-            : "Official PM-KISAN page opened & Extension notified! Authorize field population directly in the Co-Pilot widget on the portal tab."
-          : isHi
-            ? "आधिकारिक पोर्टल खुल गया है। क्रोम एक्सटेंशन लोड होने पर यह स्वतः डेटा ले लेगा, या नीचे Advanced विकल्प से JSON उपयोग करें।"
-            : "Official portal opened. Load the JanSahayak Chrome Extension to auto-populate safely without copying JSON (manual JSON fallback available under Advanced)."
+            ? "लोकल PM-KISAN Stage 2 सिमुलेशन टैब खुल गया है — Co-Pilot विजेट में 'Authorize & Fill' दबाकर लाइव फॉर्म भरना देखें।"
+            : "Local PM-KISAN Stage 2 Simulation tab opened & Extension notified! Click 'Authorize & Fill' in the Co-Pilot widget to watch guided autofill."
+          : extensionConnected
+            ? isHi
+              ? "आधिकारिक पोर्टल खुल गया है और JanSahayak Co-Pilot एक्सटेंशन तैयार है — बिना JSON कॉपी किए फॉर्म भरें।"
+              : "Official PM-KISAN page opened & Extension notified! Authorize field population directly in the Co-Pilot widget on the portal tab."
+            : isHi
+              ? "आधिकारिक पोर्टल खुल गया है। क्रोम एक्सटेंशन लोड होने पर यह स्वतः डेटा ले लेगा, या नीचे Advanced विकल्प से JSON उपयोग करें।"
+              : "Official portal opened. Load the JanSahayak Chrome Extension to auto-populate safely without copying JSON (manual JSON fallback available under Advanced)."
       );
       await refreshActiveCitizen();
     } catch (err) {
@@ -1525,6 +1565,13 @@ export default function JanSahayakApp() {
           </div>
         )}
 
+        {voiceNotice && (
+          <div style={{ background: "#FFFBEB", borderBottom: "1px solid #FDE68A", padding: "5px 14px", fontSize: "0.72rem", fontWeight: 600, color: "#92400E", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <span>🔊 {voiceNotice}</span>
+            <button type="button" className="tts-mini-btn" onClick={() => setVoiceNotice("")}>✕</button>
+          </div>
+        )}
+
         {globalError && (
           <div className="error-banner" style={{ margin: "8px 14px 0", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
             <span>{globalError}</span>
@@ -1610,23 +1657,58 @@ export default function JanSahayakApp() {
                     {/* Clean Scheme Match Cards right inside Conversation */}
                     {(m.matchedSchemes || []).map((ms, idx) => {
                       const tone = idx % 2 === 0 ? "sage" : "peach";
-                      const totalReqs = ms.satisfied_docs_from_vault.length + ms.missing_docs.length;
+                      const satDocs = ms.satisfied_docs_from_vault || [];
+                      const missDocs = ms.missing_docs || [];
+                      const cites = ms.citations || [];
+                      const totalReqs = satDocs.length + missDocs.length;
+                      const verdictLabel =
+                        ms.verdict === "ELIGIBLE"
+                          ? isHi ? "✓ प्रारंभिक पात्रता मेल" : "✓ Preliminary Match"
+                          : ms.verdict === "INELIGIBLE"
+                            ? isHi ? "✕ अपात्र (नियम जांच)" : "✕ Ineligible (Rule Check)"
+                            : ms.verdict === "NEEDS_INFO"
+                              ? isHi ? "❓ जानकारी आवश्यक" : "❓ Profile Info Needed"
+                              : isHi ? "⚠ दस्तावेज़ बाकी" : "⚠ Docs Needed";
                       return (
                         <div
                           key={`${m.id}-${ms.slug}`}
                           className={`scheme-quick-card ${tone}`}
                           style={{ width: "100%", marginTop: 6, flexDirection: "column", alignItems: "stretch", gap: 6, cursor: "default" }}
                         >
-                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6 }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 6, flexWrap: "wrap" }}>
                             <strong style={{ fontSize: "0.95rem", color: "#4A2C12" }}>
                               {isHi ? ms.name_hi || ms.name_en : ms.name_en}
                             </strong>
-                            <span className={`tag-chip ${ms.missing_docs.length === 0 ? "ok" : "miss"}`}>
-                              {ms.satisfied_docs_from_vault.length}/{Math.max(1, totalReqs)} {isHi ? "दस्तावेज़" : "Docs"}
-                            </span>
+                            <div style={{ display: "flex", gap: 4, flexWrap: "wrap" }}>
+                              <span className={`tag-chip ${ms.verdict === "INELIGIBLE" ? "miss" : "ok"}`}>
+                                {verdictLabel}
+                              </span>
+                              <span className={`tag-chip ${missDocs.length === 0 ? "ok" : "miss"}`}>
+                                {satDocs.length}/{Math.max(1, totalReqs)} {isHi ? "दस्तावेज़" : "Docs"}
+                              </span>
+                            </div>
                           </div>
                           <div style={{ fontSize: "0.8rem", fontWeight: 600, color: "#4A2C12" }}>
                             {isHi ? ms.benefit_summary_hi || ms.benefit_summary_en : ms.benefit_summary_en}
+                          </div>
+                          {cites.length > 0 && (
+                            <details style={{ fontSize: "0.73rem", color: "#5D422B", background: "rgba(255,255,255,0.6)", borderRadius: 8, padding: "4px 8px" }}>
+                              <summary style={{ cursor: "pointer", fontWeight: 700 }}>
+                                📚 {isHi ? `आधिकारिक स्रोत (${cites.length})` : `Official Citations (${cites.length})`}
+                              </summary>
+                              <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                                {cites.map((c, ci) => (
+                                  <div key={`${c.chunk_id || ci}`} style={{ borderTop: "1px dashed #E7D5BE", paddingTop: 3 }}>
+                                    <strong>{c.section || "MyScheme"}</strong> ({Math.round((c.similarity || 0) * 100)}%): {c.snippet}
+                                  </div>
+                                ))}
+                              </div>
+                            </details>
+                          )}
+                          <div style={{ fontSize: "0.69rem", color: "#755336", fontStyle: "italic" }}>
+                            {isHi
+                              ? "प्रारंभिक मार्गदर्शन — अंतिम पात्रता आधिकारिक पोर्टल द्वारा निर्धारित होती है।"
+                              : "Preliminary guidance only — official government portal verifies final eligibility."}
                           </div>
                           <button
                             type="button"
@@ -1646,6 +1728,23 @@ export default function JanSahayakApp() {
                         </div>
                       );
                     })}
+
+                    {/* Quick Follow-Up Clarification Choices */}
+                    {m.role === "assistant" && (m.followUpQuestions || []).length > 0 && (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                        {(m.followUpQuestions || []).slice(0, 2).map((fq) => (
+                          <button
+                            key={fq.field_key}
+                            type="button"
+                            className="doc-action-chip"
+                            style={{ fontSize: "0.74rem", textAlign: "left" }}
+                            onClick={() => setInputMessage(fq.question_localized || (isHi ? fq.question_hi : fq.question_en))}
+                          >
+                            💬 {fq.question_localized || (isHi ? fq.question_hi : fq.question_en)}
+                          </button>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 ))}
 
@@ -1656,15 +1755,24 @@ export default function JanSahayakApp() {
                       {isHi ? "बोलें या नीचे से चुनें:" : "Tap to ask or speak freely below:"}
                     </div>
                     {[
+                      ...(languages.find((l) => l.code === voiceLang && !l.code.startsWith("hi") && !l.code.startsWith("en"))?.sample_prompt
+                        ? [
+                            {
+                              hi: `🌐 ${languages.find((l) => l.code === voiceLang)?.native_name}: ${languages.find((l) => l.code === voiceLang)?.sample_prompt}`,
+                              en: `🌐 ${languages.find((l) => l.code === voiceLang)?.native_name}: ${languages.find((l) => l.code === voiceLang)?.sample_prompt}`,
+                              q: languages.find((l) => l.code === voiceLang)!.sample_prompt,
+                            },
+                          ]
+                        : []),
                       {
                         hi: "🌾 मैं किसान हूँ, मेरे लिए कौन सी योजनाएं हैं?",
                         en: "🌾 Which farmer schemes am I eligible for?",
                         q: isHi ? "मैं किसान हूँ, मेरे लिए कौन सी योजनाएं हैं?" : "Which farmer schemes am I eligible for?",
                       },
                       {
-                        hi: "🎓 ओबीसी छात्रवृत्ति के बारे में बताएं",
-                        en: "🎓 Explain OBC post-matric scholarship rules",
-                        q: isHi ? "ओबीसी छात्रवृत्ति के नियम और दस्तावेज़ बताएं" : "Explain OBC scholarship eligibility and documents",
+                        hi: "⚖️ पीएम-किसान और आयुष्मान भारत की तुलना करें",
+                        en: "⚖️ Compare PM-KISAN and Ayushman Bharat",
+                        q: isHi ? "पीएम-किसान और आयुष्मान भारत की तुलना करें" : "Compare PM-KISAN and Ayushman Bharat",
                       },
                       {
                         hi: "🌾 पीएम-किसान का आवेदन भर दें",
@@ -2077,7 +2185,7 @@ export default function JanSahayakApp() {
                   </div>
                   <span className={`tag-chip ${row.risk_level === "HIGH" ? "miss" : "ok"}`}>{row.risk_level} RISK</span>
                 </div>
-                {row.warnings[0] && (
+                {(row.warnings || [])[0] && (
                   <div style={{ fontSize: "0.73rem", color: "#9B1C2E", fontWeight: 700 }}>
                     ⚠ {isHi ? row.warnings[0].message_hi : row.warnings[0].message_en}
                   </div>
@@ -2345,7 +2453,12 @@ export default function JanSahayakApp() {
 
                           {(activeApp.portal_state === "DRAFT" ||
                             activeApp.portal_state === "READY_TO_APPLY" ||
-                            !activeApp.portal_state) && (
+                            !activeApp.portal_state) && (() => {
+                            const hasUnresolvedRequired = (activeApp.missing_required_fields || []).some(
+                              (k) => !(editableFormData[k] ?? "").trim()
+                            );
+                            const portalLaunchDisabled = portalBusy || !portalConsent || hasUnresolvedRequired;
+                            return (
                             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                               <label style={{ fontSize: "0.74rem", fontWeight: 700, display: "flex", alignItems: "flex-start", gap: 6, color: "#1E293B" }}>
                                 <input
@@ -2357,19 +2470,42 @@ export default function JanSahayakApp() {
                                   ? "मैं आधिकारिक सरकारी पोर्टल पर सहायक रूप से गैर-संवेदनशील डेटा भरने की अनुमति देता/देती हूँ (Aadhaar/OTP स्वयं डालूँगा)।"
                                   : "I consent to preparing a non-sensitive portal assist payload (I will enter Aadhaar/CAPTCHA/OTP myself)."}
                               </label>
-                              <button
-                                type="button"
-                                className="doc-action-chip"
-                                style={{ alignSelf: "flex-start", fontWeight: 700 }}
-                                disabled={portalBusy || !portalConsent || (activeApp.missing_required_fields?.length || 0) > 0}
-                                onClick={() => void handlePreparePortalAssist()}
-                              >
-                                {isHi
-                                  ? "🌐 आधिकारिक पोर्टल सहायता शुरू करें"
-                                  : "🌐 Apply on Official Portal"}
-                              </button>
+                              {hasUnresolvedRequired && (
+                                <div style={{ fontSize: "0.72rem", color: "#B45309", fontWeight: 600 }}>
+                                  {isHi
+                                    ? "कृपया ऊपर आवश्यक खाली फ़ील्ड भरें।"
+                                    : "Please fill the missing required fields above first."}
+                                </div>
+                              )}
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                                <button
+                                  type="button"
+                                  className="doc-action-chip"
+                                  style={{ alignSelf: "flex-start", fontWeight: 700 }}
+                                  disabled={portalLaunchDisabled}
+                                  onClick={() => void handlePreparePortalAssist()}
+                                >
+                                  {isHi
+                                    ? "🌐 आधिकारिक पोर्टल सहायता शुरू करें"
+                                    : "🌐 Apply on Official Portal"}
+                                </button>
+                                {activeApp.scheme_slug === "pm-kisan" && (
+                                  <button
+                                    type="button"
+                                    className="doc-action-chip"
+                                    style={{ alignSelf: "flex-start", fontWeight: 700, borderColor: "#D97706", color: "#92400E", background: "#FFFBEB" }}
+                                    disabled={portalLaunchDisabled}
+                                    onClick={() => void handlePreparePortalAssist(`${PMKISAN_STAGE2_SIM_URL}?demo=1`)}
+                                  >
+                                    {isHi
+                                      ? "🧪 डेमो सिमुलेशन: वेबसाइट खोलें व फॉर्म भरें ↗"
+                                      : "🧪 Simulate Portal Opening & Stage 2 Fill (Demo) ↗"}
+                                  </button>
+                                )}
+                              </div>
                             </div>
-                          )}
+                            );
+                          })()}
 
                           {(activeApp.portal_state === "PORTAL_OPENED" ||
                             activeApp.portal_state === "AWAITING_USER_ACTION" ||
@@ -2385,6 +2521,31 @@ export default function JanSahayakApp() {
                                 >
                                   🔗 Open Official Portal ↗
                                 </a>
+                                {activeApp.scheme_slug === "pm-kisan" && (
+                                  <button
+                                    type="button"
+                                    className="doc-action-chip"
+                                    style={{ fontWeight: 700, borderColor: "#D97706", color: "#92400E", background: "#FFFBEB" }}
+                                    onClick={() => {
+                                      if (typeof window !== "undefined") {
+                                        if (portalSessionPlan) {
+                                          window.postMessage(
+                                            { type: "JANSAHAYAK_HANDOFF_PLAN", plan: portalSessionPlan },
+                                            window.location.origin
+                                          );
+                                        }
+                                        window.open(`${PMKISAN_STAGE2_SIM_URL}?demo=1`, "_blank", "noopener,noreferrer");
+                                      }
+                                      setPortalNotice(
+                                        isHi
+                                          ? "लोकल Stage 2 सिमुलेशन टैब खुल गया — Co-Pilot विजेट में 'Authorize & Fill' दबाएं।"
+                                          : "Stage 2 Simulation opened & synced! Click 'Authorize & Fill' inside the Co-Pilot widget."
+                                      );
+                                    }}
+                                  >
+                                    🧪 Open Stage 2 Simulator (Demo) ↗
+                                  </button>
+                                )}
                                 {portalSessionPlan && (
                                   <button
                                     type="button"

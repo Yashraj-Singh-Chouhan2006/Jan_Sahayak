@@ -12,8 +12,9 @@ function sanitizePlan(rawPlan) {
       Boolean(f.human_gate) ||
       f.input_type === "human_only" ||
       SENSITIVE_FIELD_RE.test(String(f.internal_field || ""));
+    const isBankAccount = f.internal_field === "bank_account_no";
     let safeValue = isHuman ? null : f.value ?? null;
-    if (typeof safeValue === "string" && /\b\d{12}\b/.test(safeValue)) {
+    if (!isBankAccount && typeof safeValue === "string" && /\b\d{12}\b/.test(safeValue)) {
       safeValue = null;
     }
     return {
@@ -42,7 +43,9 @@ function sanitizePlan(rawPlan) {
 
 async function notifyOpenPortalTabs(plan) {
   try {
-    const tabs = await chrome.tabs.query({ url: ["https://pmkisan.gov.in/*", "http://127.0.0.1/*"] });
+    const tabs = await chrome.tabs.query({
+      url: ["https://pmkisan.gov.in/*", "http://127.0.0.1/*", "http://localhost/*"],
+    });
     for (const tab of tabs) {
       if (tab.id) {
         chrome.tabs.sendMessage(tab.id, { type: "JANSAHAYAK_PLAN_UPDATED", plan }).catch(() => {});
