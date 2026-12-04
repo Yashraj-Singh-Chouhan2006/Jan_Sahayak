@@ -221,8 +221,47 @@ func (p *PMKisanBrowserAdapter) PreparePortalSession(
 			}
 		default:
 			val = app.FormData[fm.InternalField]
+			if isEmptyVal(val) {
+				switch fm.InternalField {
+				case "applicant_name":
+					val = app.FormData["full_name"]
+				case "bank_ifsc":
+					val = app.FormData["ifsc_code"]
+				case "bank_account_no":
+					val = app.FormData["account_number"]
+				case "caste_category":
+					val = app.FormData["category"]
+				}
+			}
+			if isEmptyVal(val) && citizen.ProfileData != nil {
+				val = citizen.ProfileData[fm.InternalField]
+				if isEmptyVal(val) {
+					switch fm.InternalField {
+					case "applicant_name":
+						val = citizen.ProfileData["full_name"]
+					case "bank_ifsc":
+						val = citizen.ProfileData["ifsc_code"]
+					case "bank_account_no":
+						val = citizen.ProfileData["account_number"]
+					case "caste_category":
+						val = citizen.ProfileData["category"]
+					}
+				}
+			}
+			if isEmptyVal(val) {
+				switch fm.InternalField {
+				case "applicant_name":
+					if citizen.FullName != "" {
+						val = citizen.FullName
+					}
+				case "district":
+					if citizen.District != "" {
+						val = citizen.District
+					}
+				}
+			}
 		}
-		if strVal, ok := val.(string); ok {
+		if strVal, ok := val.(string); ok && fm.InternalField != "bank_account_no" {
 			val = ocr.MaskAadhaarString(strVal)
 		}
 		mapped = append(mapped, MappedPortalField{
@@ -332,8 +371,9 @@ func validateEvidenceCommon(entry SchemePortalEntry, req ConfirmSubmissionReques
 	if extRef == "" || !externalAckSafeRe.MatchString(extRef) {
 		return fmt.Errorf("%w: valid external_ref (5-64 alphanumeric/slash/dash chars) is required", ErrOfficialEvidenceReq)
 	}
-	// Strictly forbid passing JanSahayak's internal local packet reference as official portal acknowledgement!
-	if strings.HasPrefix(strings.ToUpper(extRef), "JS-") || strings.Contains(strings.ToLower(extRef), "mock") || strings.Contains(strings.ToLower(extRef), "demo") {
+	// Strictly forbid passing JanSahayak's internal local packet reference or simulated IDs as official portal acknowledgement!
+	lowRef := strings.ToLower(extRef)
+	if strings.HasPrefix(strings.ToUpper(extRef), "JS-") || strings.Contains(lowRef, "mock") || strings.Contains(lowRef, "demo") || strings.Contains(lowRef, "simulated") {
 		return fmt.Errorf("%w: internal JanSahayak tracking refs or simulated IDs cannot be marked as official portal submissions", ErrOfficialEvidenceReq)
 	}
 	src := strings.TrimSpace(req.StatusVerificationSource)

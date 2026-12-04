@@ -2,6 +2,37 @@ export type TTSState = "idle" | "playing" | "paused";
 
 const INDIC_SCRIPT_RE = /[\u0900-\u0DFF]/;
 
+export interface VoiceSupportStatus {
+  supported: boolean;
+  voice: SpeechSynthesisVoice | null;
+  reason?: string;
+}
+
+export function inspectVoiceSupport(
+  voices: SpeechSynthesisVoice[],
+  targetLang: string
+): VoiceSupportStatus {
+  if (!voices.length) {
+    return {
+      supported: false,
+      voice: null,
+      reason: "Browser speech voices not loaded or unavailable on this system.",
+    };
+  }
+  const targetLow = (targetLang || "hi-IN").toLowerCase();
+  const prefix = targetLow.split("-")[0];
+  const exact = voices.find((v) => (v.lang || "").toLowerCase() === targetLow);
+  const byPrefix = voices.find((v) => (v.lang || "").toLowerCase().startsWith(`${prefix}-`) || (v.lang || "").toLowerCase() === prefix);
+  if (exact || byPrefix) {
+    return { supported: true, voice: pickBestVoice(voices, targetLang, "अ") };
+  }
+  return {
+    supported: false,
+    voice: null,
+    reason: `No native ${targetLang} voice installed in this browser; displaying text accurately without mispronunciation.`,
+  };
+}
+
 export function pickBestVoice(
   voices: SpeechSynthesisVoice[],
   targetLang: string,
@@ -25,12 +56,11 @@ export function pickBestVoice(
     } else {
       if (vl === targetLang.toLowerCase()) score += 100;
       else if (vl.startsWith(`${targetPrefix}-`) || vl === targetPrefix) score += 85;
-      else if (vl.startsWith("hi")) score += 65;
-      else if (vl.endsWith("-in")) score += 40;
+      else if (targetPrefix === "mr" && vl.startsWith("hi")) score += 65; // Marathi Devanagari fallback only when Devanagari-compatible
       else return -100;
     }
 
-    if (vn.includes("natural")) score += 30;
+    if (vn.includes("natural")) score += 35;
     if (vn.includes("google")) score += 25;
     if (vn.includes("online")) score += 20;
     if (vn.includes("microsoft")) score += 15;

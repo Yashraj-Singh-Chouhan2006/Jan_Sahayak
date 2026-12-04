@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -134,6 +135,7 @@ func LoadMySchemeDataset(path string, maxSchemes int) ([]ParsedScheme, error) {
 			CreatedAt: now,
 			UpdatedAt: now,
 		}
+		applyFlagshipMetadataOverlay(&scheme)
 
 		var chunks []models.SchemeChunk
 		chunkIdx := 0
@@ -323,7 +325,89 @@ func cleanDatasetText(s string) string {
 	s = strings.ReplaceAll(s, "�", " ")
 	s = strings.ReplaceAll(s, "", " ")
 	s = strings.ReplaceAll(s, "", " ")
+	s = bulletInsideNumRe.ReplaceAllString(s, "$1$2")
 	return strings.TrimSpace(s)
+}
+
+var bulletInsideNumRe = regexp.MustCompile(`([0-9][,0-9.]*)\s*•\s*([0-9]+)`)
+
+func applyFlagshipMetadataOverlay(scheme *models.Scheme) {
+	if scheme == nil {
+		return
+	}
+	overlays := map[string]struct {
+		NameHi    string
+		SummaryHi string
+		Category  string
+	}{
+		"ssy": {
+			NameHi:    "सुकन्या समृद्धि योजना (SSY)",
+			SummaryHi: "10 वर्ष से कम उम्र की बालिका के लिए कर-मुक्त बचत खाता एवं उच्च ब्याज दर सुरक्षा।",
+			Category:  "women_welfare",
+		},
+		"apy": {
+			NameHi:    "अटल पेंशन योजना (APY)",
+			SummaryHi: "18 से 40 वर्ष के असंगठित क्षेत्र के नागरिकों के लिए 60 वर्ष की आयु के बाद ₹1,000 से ₹5,000 मासिक गारंटीड पेंशन।",
+			Category:  "social_security",
+		},
+		"pmv": {
+			NameHi:    "पीएम विश्वकर्मा योजना (PMV)",
+			SummaryHi: "पारंपरिक कारीगरों और शिल्पकारों को कौशल प्रशिक्षण, ₹15,000 टूलकिट सहायता और रियायती ऋण।",
+			Category:  "msme_livelihood",
+		},
+		"pmuy": {
+			NameHi:    "प्रधानमंत्री उज्ज्वला योजना (PMUY)",
+			SummaryHi: "गरीब परिवार की वयस्क महिलाओं को निःशुल्क एलपीजी गैस कनेक्शन (₹1,600 सहायता)।",
+			Category:  "women_welfare",
+		},
+		"pmuy2": {
+			NameHi:    "प्रधानमंत्री उज्ज्वला योजना 2.0 (PMUY 2.0)",
+			SummaryHi: "पात्र परिवार की वयस्क महिलाओं को बिना सुरक्षा जमा के एलपीजी कनेक्शन, पहला रिफिल व चूल्हा सहायता।",
+			Category:  "women_welfare",
+		},
+		"mgnrega": {
+			NameHi:    "महात्मा गांधी राष्ट्रीय ग्रामीण रोजगार गारंटी अधिनियम (मनरेगा)",
+			SummaryHi: "ग्रामीण परिवारों के वयस्क सदस्यों को प्रति वर्ष 100 दिनों के अकुशल शारीरिक रोजगार की कानूनी गारंटी।",
+			Category:  "employment",
+		},
+		"nsap-ignoaps": {
+			NameHi:    "इंदिरा गांधी राष्ट्रीय वृद्धावस्था पेंशन योजना (NSAP)",
+			SummaryHi: "गरीबी रेखा से नीचे (BPL) 60 वर्ष या उससे अधिक आयु के वरिष्ठ नागरिकों को मासिक वृद्धावस्था पेंशन।",
+			Category:  "social_security",
+		},
+		"pmfby": {
+			NameHi:    "प्रधानमंत्री फसल बीमा योजना (PMFBY)",
+			SummaryHi: "खरीफ और रबी फसलों के प्राकृतिक आपदा या कीट नुकसान पर किसानों को व्यापक फसल बीमा सुरक्षा।",
+			Category:  "agriculture",
+		},
+		"csspostmsossi": {
+			NameHi:    "ओबीसी छात्रों के लिए पोस्ट-मैट्रिक छात्रवृत्ति योजना",
+			SummaryHi: "भारत में अध्ययनरत ओबीसी छात्रों को ट्यूशन शुल्क और रखरखाव भत्ते हेतु वित्तीय सहायता।",
+			Category:  "education",
+		},
+		"pmmvy": {
+			NameHi:    "प्रधानमंत्री मातृ वंदना योजना (PMMVY)",
+			SummaryHi: "गर्भवती एवं स्तनपान कराने वाली माताओं को मजदूरी क्षतिपूर्ति एवं पोषण हेतु मातृत्व नकद सहायता।",
+			Category:  "women_welfare",
+		},
+		"kcc": {
+			NameHi:    "किसान क्रेडिट कार्ड (KCC)",
+			SummaryHi: "किसानों को खेती, बीज, खाद और कृषि आवश्यकताओं हेतु सस्ते ब्याज पर अल्पकालिक कृषि ऋण।",
+			Category:  "agriculture",
+		},
+		"pmmy": {
+			NameHi:    "प्रधानमंत्री मुद्रा योजना (PMMY)",
+			SummaryHi: "सूक्ष्म एवं लघु उद्यमों को शिशु, किशोर और तरुण श्रेणियों में गैर-कृषि व्यवसाय ऋण।",
+			Category:  "msme_livelihood",
+		},
+	}
+	if ov, ok := overlays[scheme.Slug]; ok {
+		scheme.NameHi = ov.NameHi
+		scheme.BenefitSummaryHi = ov.SummaryHi
+		if ov.Category != "" {
+			scheme.Category = ov.Category
+		}
+	}
 }
 
 func firstCleanSentence(s string, maxLen int) string {

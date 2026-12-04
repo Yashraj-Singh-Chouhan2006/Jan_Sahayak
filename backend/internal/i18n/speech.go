@@ -9,6 +9,10 @@ import (
 
 var (
 	urlRegex          = regexp.MustCompile(`https?://\S+`)
+	markdownHdrRegex  = regexp.MustCompile(`(?m)^#{1,6}\s*`)
+	citationMetaRegex = regexp.MustCompile(`\[(?:Chunk|Scheme|Source)[^\]]*\]`)
+	jsonBraceRegex    = regexp.MustCompile(`\{[^{}]{0,240}\}`)
+	isoDateRegex      = regexp.MustCompile(`\b(19\d{2}|20\d{2})-(\d{2})-(\d{2})\b`)
 	rupeeAmountRegex  = regexp.MustCompile(`(?:₹|Rs\.?|INR)\s*([0-9][0-9,]*(?:\.[0-9]+)?)\+?`)
 	commaNumberRegex  = regexp.MustCompile(`\b([0-9]{1,3}(?:,[0-9]{2,3})+)\+?`)
 	plainBigNumRegex  = regexp.MustCompile(`\b([1-9][0-9]{2,7})\b`)
@@ -28,14 +32,51 @@ func BuildCleanSpeechText(langCode, raw string) string {
 		return ""
 	}
 
-	// Remove synthetic "[मराठी] " tag prefix if present.
+	// Strip bracket tags, markdown headers, embedded citation/scheme tags, JSON fragments, and raw URLs.
 	s = bracketTagRegex.ReplaceAllString(s, "")
-	// Replace URLs cleanly so TTS doesn't spell "h t t p s colon slash slash".
-	if l == "hi-IN" {
-		s = urlRegex.ReplaceAllString(s, "आधिकारिक पोर्टल")
-	} else {
-		s = urlRegex.ReplaceAllString(s, "the official portal")
-	}
+	s = markdownHdrRegex.ReplaceAllString(s, "")
+	s = citationMetaRegex.ReplaceAllString(s, "")
+	s = jsonBraceRegex.ReplaceAllString(s, "")
+	s = urlRegex.ReplaceAllString(s, localizedPortalWord(l))
+
+	// Expand ISO dates (YYYY-MM-DD) into natural spoken date format.
+	s = isoDateRegex.ReplaceAllStringFunc(s, func(m string) string {
+		parts := strings.Split(m, "-")
+		if len(parts) != 3 {
+			return m
+		}
+		monthIdx, err := strconv.Atoi(parts[1])
+		dayNum, err2 := strconv.Atoi(parts[2])
+		if err != nil || err2 != nil || monthIdx < 1 || monthIdx > 12 {
+			return m
+		}
+		months := []string{"January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"}
+		if l == "hi-IN" {
+			monthsHi := []string{"जनवरी", "फ़रवरी", "मार्च", "अप्रैल", "मई", "जून", "जुलाई", "अगस्त", "सितंबर", "अक्टूबर", "नवंबर", "दिसंबर"}
+			return fmt.Sprintf("%d %s %s", dayNum, monthsHi[monthIdx-1], parts[0])
+		}
+		return fmt.Sprintf("%d %s %s", dayNum, months[monthIdx-1], parts[0])
+	})
+
+	// Pronounce official scheme abbreviations clearly instead of choppy hyphen-splitting.
+	abbrevReplacer := strings.NewReplacer(
+		"PM-KISAN", spokenPMKisan(l),
+		"PM-JAY", spokenPMJay(l),
+		"AB-PMJAY", spokenPMJay(l),
+		"PMAY-G", "P M Awas Yojana Gramin",
+		"PMMVY", "P M Matru Vandana Yojana",
+		"PMMY", "P M Mudra Yojana",
+		"PMUY", "P M Ujjwala Yojana",
+		"MGNREGA", spokenMGNREGA(l),
+		"NSAP", "N S A P",
+		"e-KYC", "e K Y C",
+		"IFSC", "I F S C",
+		"DBT", "D B T",
+		"LPG", "L P G",
+		"BPL", "B P L",
+		"SECC-2011", "S E C C 2011",
+	)
+	s = abbrevReplacer.Replace(s)
 
 	s = maskedAadhaarRe.ReplaceAllStringFunc(s, func(m string) string {
 		sub := maskedAadhaarRe.FindStringSubmatch(m)
@@ -76,7 +117,10 @@ func BuildCleanSpeechText(langCode, raw string) string {
 		if l == "hi-IN" {
 			return numberToHindiIndianWords(n) + " रुपये"
 		}
-		return numberToEnglishIndianWords(n) + " rupees"
+		if l == "en-IN" {
+			return numberToEnglishIndianWords(n) + " rupees"
+		}
+		return formatRegionalRupeeAmount(l, n)
 	})
 
 	// Expand other comma-formatted numbers like "2,066+" or "2,50,000".
@@ -121,7 +165,11 @@ func BuildCleanSpeechText(langCode, raw string) string {
 
 	replacer := strings.NewReplacer(
 		"**", "",
+		"*", "",
+		"`", "",
 		"•", ". ",
+		"✔", "",
+		"⚠", "",
 		"[", "",
 		"]", "",
 		"|", ", ",
@@ -136,6 +184,81 @@ func BuildCleanSpeechText(langCode, raw string) string {
 	s = strings.ReplaceAll(s, "..", ".")
 	s = multiSpaceRegex.ReplaceAllString(s, " ")
 	return strings.TrimSpace(s)
+}
+
+func localizedPortalWord(l string) string {
+	switch l {
+	case "hi-IN", "mr-IN":
+		return "आधिकारिक पोर्टल"
+	case "gu-IN":
+		return "અધિકૃત પોર્ટલ"
+	case "bn-IN":
+		return "সরকারি পোর্টাল"
+	case "ta-IN":
+		return "அதிகாரப்பூர்வ போர்டல்"
+	case "te-IN":
+		return "అధికారిక పోర్టల్"
+	case "kn-IN":
+		return "ಅಧಿಕೃತ ಪೋರ್ಟಲ್"
+	case "ml-IN":
+		return "ഔദ്യോഗിക പോർട്ടൽ"
+	case "pa-IN":
+		return "ਅਧਿਕਾਰਤ ਪੋਰਟਲ"
+	default:
+		return "the official portal"
+	}
+}
+
+func spokenPMKisan(l string) string {
+	switch l {
+	case "hi-IN", "mr-IN":
+		return "पीएम किसान"
+	default:
+		return "P M Kisan"
+	}
+}
+
+func spokenPMJay(l string) string {
+	switch l {
+	case "hi-IN", "mr-IN":
+		return "आयुष्मान भारत"
+	default:
+		return "P M Jay"
+	}
+}
+
+func spokenMGNREGA(l string) string {
+	switch l {
+	case "hi-IN", "mr-IN":
+		return "मनरेगा"
+	default:
+		return "M G Narega"
+	}
+}
+
+func formatRegionalRupeeAmount(l string, n int64) string {
+	rupeeUnit := map[string]string{
+		"mr-IN": "रुपये",
+		"gu-IN": "રૂપિયા",
+		"bn-IN": "টাকা",
+		"ta-IN": "ரூபாய்",
+		"te-IN": "రూపాయలు",
+		"kn-IN": "ರೂಪಾಯಿ",
+		"ml-IN": "രൂപ",
+		"pa-IN": "ਰੁਪਏ",
+	}[l]
+	if rupeeUnit == "" {
+		return numberToEnglishIndianWords(n) + " rupees"
+	}
+	if n >= 100000 && n%100000 == 0 {
+		lakhWord := map[string]string{
+			"mr-IN": "लाख", "gu-IN": "લાખ", "bn-IN": "লক্ষ",
+			"ta-IN": "லட்சம்", "te-IN": "లక్షల", "kn-IN": "ಲಕ್ಷ",
+			"ml-IN": "ലക്ഷം", "pa-IN": "ਲੱਖ",
+		}[l]
+		return fmt.Sprintf("%d %s %s", n/100000, lakhWord, rupeeUnit)
+	}
+	return fmt.Sprintf("%d %s", n, rupeeUnit)
 }
 
 func numberToEnglishIndianWords(n int64) string {

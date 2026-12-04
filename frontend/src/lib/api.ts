@@ -68,7 +68,7 @@ async function request<T>(
   path: string,
   role?: DemoRole,
   init: RequestInit = {},
-  options: { skipAuth?: boolean } = {}
+  options: { skipAuth?: boolean; timeoutMs?: number } = {}
 ): Promise<T> {
   const headers = options.skipAuth
     ? new Headers(init.headers)
@@ -78,11 +78,26 @@ async function request<T>(
     headers.set("Content-Type", "application/json");
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers,
-    cache: "no-store",
-  });
+  const timeoutMs = options.timeoutMs ?? (init.body instanceof FormData ? 45000 : 25000);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers,
+      cache: "no-store",
+      signal: init.signal || controller.signal,
+    });
+  } catch (err) {
+    if (err instanceof Error && err.name === "AbortError") {
+      throw new Error("Request timed out — please check your network or local backend and try again.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;

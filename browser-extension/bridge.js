@@ -4,7 +4,7 @@
 (() => {
   const announceReady = () => {
     window.postMessage(
-      { type: "JANSAHAYAK_EXTENSION_READY", version: "0.2.0" },
+      { type: "JANSAHAYAK_EXTENSION_READY", version: "0.3.0" },
       window.location.origin
     );
   };
