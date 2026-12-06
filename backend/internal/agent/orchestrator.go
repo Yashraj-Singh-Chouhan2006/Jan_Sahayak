@@ -106,6 +106,12 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 	}
 
 	topic := ResolveTopicContext(req.Transcript, conv.ActiveSchemeSlug, conv.CollectedAnswers)
+	// Multi-topic memory isolation: when switching topics or starting a new broad category,
+	// archive the previous topic's problem/intake/recommendations into _topic_memories and reset active slots
+	// so old context (e.g. Kisan) never pollutes a new topic (e.g. Education).
+	if topic.TopicSwitched || topic.IsBroadDiscovery || topic.IsOutOfScope {
+		archiveAndResetTopicMemory(conv.CollectedAnswers, topic.PreviousSlug)
+	}
 	filteredHistory := IsolateConversationHistory(history, topic)
 
 	activeSchemeForPrompt := topic.ActiveSchemeSlug
@@ -113,7 +119,15 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 
 	var chunks []models.SchemeChunk
 	if !topic.IsOutOfScope {
-		chunks, err = o.retriever.RetrieveContextMulti(ctx, &citizenSummary.Citizen, req.Transcript, targetSlugs, 10)
+		retrievalQuery := req.Transcript
+		retrievalLimit := 10
+		if len(targetSlugs) == 0 && !topic.TopicSwitched && !topic.IsBroadDiscovery {
+			if probCtx, ok := conv.CollectedAnswers["_problem_context"].(string); ok && strings.TrimSpace(probCtx) != "" {
+				retrievalQuery = strings.TrimSpace(probCtx + " " + req.Transcript)
+				retrievalLimit = 16
+			}
+		}
+		chunks, err = o.retriever.RetrieveContextMulti(ctx, &citizenSummary.Citizen, retrievalQuery, targetSlugs, retrievalLimit)
 		if err != nil {
 			return nil, fmt.Errorf("rag retrieval: %w", err)
 		}
@@ -155,6 +169,15 @@ func (o *Orchestrator) HandleVoiceTurn(ctx context.Context, claims models.UserCl
 
 	for k, v := range decision.ExtractedAnswers {
 		conv.CollectedAnswers[k] = v
+	}
+	if len(decision.MatchedSchemes) > 0 {
+		recSlugs := make([]string, 0, len(decision.MatchedSchemes))
+		for _, ms := range decision.MatchedSchemes {
+			if ms.Slug != "" {
+				recSlugs = append(recSlugs, ms.Slug)
+			}
+		}
+		RecordRecommendedSchemes(conv.CollectedAnswers, recSlugs)
 	}
 	if decision.Intent == "OUT_OF_SCOPE" || topic.IsOutOfScope {
 		// Clear sticky active scheme when user asks an unrelated out-of-bounds question.
@@ -310,7 +333,7 @@ func (o *Orchestrator) collectCandidateSchemesMulti(ctx context.Context, chunks 
 	}
 	for _, ch := range chunks {
 		addSlug(ch.SchemeSlug)
-		if len(out) >= 8 {
+		if len(out) >= 12 {
 			break
 		}
 	}
@@ -462,4 +485,29 @@ func verifyAndGroundDecision(decision *gemini.AgentLLMOutput, chunks []models.Sc
 		verifiedMatched = append(verifiedMatched, ms)
 	}
 	decision.MatchedSchemes = verifiedMatched
+}
+
+func archiveAndResetTopicMemory(collected map[string]any, prevSlug string) {
+	if collected == nil {
+		return
+	}
+	memMap, _ := collected["_topic_memories"].(map[string]any)
+	if memMap == nil {
+		memMap = map[string]any{}
+	}
+	key := prevSlug
+	if key == "" {
+		key = "general"
+	}
+	snapshot := map[string]any{}
+	for _, k := range []string{"_problem_context", "_intake_asked", "_intake_answered", "_recommended_schemes"} {
+		if v, ok := collected[k]; ok {
+			snapshot[k] = v
+			delete(collected, k)
+		}
+	}
+	if len(snapshot) > 0 {
+		memMap[key] = snapshot
+		collected["_topic_memories"] = memMap
+	}
 }

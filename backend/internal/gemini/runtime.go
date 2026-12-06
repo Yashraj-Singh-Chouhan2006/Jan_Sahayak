@@ -259,3 +259,164 @@ CONTEXT:
 	}
 	return &out, nil
 }
+
+// ============================================================================
+// GroqClient — Ultra-Fast OpenAI-Compatible Generative AI (GROQ_API_KEY)
+// ============================================================================
+
+// GroqClient powers generative multilingual RAG responses via Groq Cloud API.
+type GroqClient struct {
+	apiKey   string
+	model    string
+	fallback AIClient
+	http     *http.Client
+}
+
+// NewGroqClient constructs a Groq generative client backed by local OCR/embedding helpers.
+func NewGroqClient(apiKey, model string, fallback AIClient) *GroqClient {
+	if strings.TrimSpace(model) == "" {
+		model = "llama-3.3-70b-versatile"
+	}
+	return &GroqClient{
+		apiKey:   strings.TrimSpace(apiKey),
+		model:    strings.TrimSpace(model),
+		fallback: fallback,
+		http:     &http.Client{Timeout: 30 * time.Second},
+	}
+}
+
+func (g *GroqClient) ProviderName() string {
+	return fmt.Sprintf("groq-live (%s)", g.model)
+}
+
+func (g *GroqClient) EmbedText(ctx context.Context, text string) ([]float32, error) {
+	return g.fallback.EmbedText(ctx, text)
+}
+
+func (g *GroqClient) ExtractDocumentOCR(ctx context.Context, filename, mimeType string, data []byte, docTypeHint string) (*OCRExtractionResult, error) {
+	return g.fallback.ExtractDocumentOCR(ctx, filename, mimeType, data, docTypeHint)
+}
+
+func (g *GroqClient) TranscribeAudio(ctx context.Context, mimeType string, data []byte, languageHint string) (string, error) {
+	return g.fallback.TranscribeAudio(ctx, mimeType, data, languageHint)
+}
+
+func (g *GroqClient) RunAgentTurn(ctx context.Context, input AgentPromptInput) (*AgentLLMOutput, error) {
+	langSpec := i18n.NormalizeLanguage(input.Language)
+	compact := input
+	if len(compact.RetrievedChunks) > 6 {
+		compact.RetrievedChunks = compact.RetrievedChunks[:6]
+	}
+	for i := range compact.RetrievedChunks {
+		if len(compact.RetrievedChunks[i].Content) > 380 {
+			compact.RetrievedChunks[i].Content = compact.RetrievedChunks[i].Content[:380] + "..."
+		}
+	}
+	if len(compact.CandidateSchemes) > 4 {
+		compact.CandidateSchemes = compact.CandidateSchemes[:4]
+	}
+	if len(compact.History) > 4 {
+		compact.History = compact.History[len(compact.History)-4:]
+	}
+	inputBytes, _ := json.Marshal(compact)
+
+	systemPrompt := fmt.Sprintf(`You are JanSahayak, a warm, concise, multilingual welfare copilot for Indian citizens backed by 2,066+ official MyScheme.gov.in schemes.
+Respond strictly in %s (%s / %s).
+
+CRITICAL STYLE & TOPIC RULES:
+1. SHORT & TO THE POINT: Keep reply_localized and speech_text brief, crisp, and easy to understand (2-4 short sentences max, or at most 3 short bullet points). NEVER write long paragraphs or walls of text!
+2. STRICT TOPIC ISOLATION: Focus ONLY on the current query, TargetSchemeSlugs, and RetrievedChunks. If TopicSwitched=true or IsBroadDiscovery=true (e.g. user previously asked about farming/kisan and now asks about education/housing/health), NEVER mention or mix the previous topic!
+3. CONSULTATIVE PROBLEM-TO-APPLY FLOW:
+   - LISTEN & CLARIFY: If the citizen shares a situation/problem without naming a scheme and key details (occupation/need, income, age/category) are missing, ask 2-3 very short questions in follow_up_questions (intent="DISCOVER", should_autofill=false).
+   - RECOMMEND & ASK: Once you have context (or IsBroadDiscovery=true), list top 2-3 best matching schemes in matched_schemes and ask ONE short line: which scheme should I apply for?
+   - AUTO-APPLY: When the citizen chooses a scheme (by name, "1", "pehli wali", or "apply"), set intent="APPLY_SCHEME", target_scheme_slug="<chosen-slug>", should_autofill=true.
+4. OUT-OF-SCOPE: Only set intent="OUT_OF_SCOPE" for completely unrelated queries (weather, cricket, recipes, coding). Personal land/income/education/family/housing/health/job statements are ALWAYS in-scope!
+5. PURE TARGET LANGUAGE (NO MIXING): Write reply_localized and speech_text 100%% in pure %s (%s) native script. Translate ALL scheme benefits, eligibility points, and questions into natural %s — NEVER mix English sentences, English explanations, or Hinglish into a non-English response (keep only proper scheme acronyms like PM-KISAN if needed). Write speech_text as short, natural spoken prose (no markdown, no URLs, no bullet symbols). Cite ONLY chunk_id and scheme_slug values present in RetrievedChunks.
+
+Return ONLY valid JSON matching this schema:
+{
+  "intent": "DISCOVER|QA_RAG|CHECK_ELIGIBILITY|APPLY_SCHEME|FOLLOWUP_ANSWER|CONFIRM_SUBMIT|OUT_OF_SCOPE",
+  "target_scheme_slug": "slug or empty",
+  "reply_localized": "Warm response in %s",
+  "reply_hi": "Hindi response",
+  "reply_en": "English response",
+  "speech_text": "Clean spoken voice response in %s",
+  "extracted_answers": {},
+  "matched_schemes": [
+    {
+      "slug": "...",
+      "name_en": "...",
+      "name_hi": "...",
+      "verdict": "ELIGIBLE|CONDITIONALLY_ELIGIBLE|INELIGIBLE|NEEDS_INFO",
+      "benefit_summary_en": "...",
+      "benefit_summary_hi": "...",
+      "satisfied_docs_from_vault": ["aadhaar"],
+      "missing_docs": ["caste_certificate"],
+      "citations": [{"chunk_id": "...", "scheme_slug": "...", "section": "...", "snippet": "...", "similarity": 0.9}]
+    }
+  ],
+  "follow_up_questions": [
+    {"field_key": "...", "question_hi": "...", "question_en": "...", "question_localized": "...", "answer_type": "boolean|string|number"}
+  ],
+  "should_autofill": false,
+  "should_submit": false
+}`, langSpec.NameEn, langSpec.NativeName, langSpec.Code, langSpec.NameEn, langSpec.NativeName, langSpec.NameEn, langSpec.NameEn, langSpec.NameEn)
+
+	reqBody, _ := json.Marshal(map[string]any{
+		"model":       g.model,
+		"temperature": 0.3,
+		"response_format": map[string]string{
+			"type": "json_object",
+		},
+		"messages": []map[string]string{
+			{"role": "system", "content": systemPrompt},
+			{"role": "user", "content": string(inputBytes)},
+		},
+	})
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(reqBody))
+	if err != nil {
+		return g.fallback.RunAgentTurn(ctx, input)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+g.apiKey)
+
+	resp, err := g.http.Do(req)
+	if err != nil {
+		log.Printf("WARN groq request failed (%v); degrading to fallback", err)
+		return g.fallback.RunAgentTurn(ctx, input)
+	}
+	defer resp.Body.Close()
+
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 300 {
+		log.Printf("WARN groq HTTP %d: %s; degrading to fallback", resp.StatusCode, string(raw))
+		return g.fallback.RunAgentTurn(ctx, input)
+	}
+
+	var groqResp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &groqResp); err != nil || len(groqResp.Choices) == 0 {
+		log.Printf("WARN decode groq envelope failed (%v); degrading to fallback", err)
+		return g.fallback.RunAgentTurn(ctx, input)
+	}
+
+	var out AgentLLMOutput
+	if err := json.Unmarshal([]byte(cleanJSONBlock(groqResp.Choices[0].Message.Content)), &out); err != nil {
+		log.Printf("WARN unmarshal groq json failed (%v); degrading to fallback", err)
+		return g.fallback.RunAgentTurn(ctx, input)
+	}
+	if out.ReplyLocalized == "" {
+		if langSpec.Code == "en-IN" {
+			out.ReplyLocalized = out.ReplyEn
+		} else {
+			out.ReplyLocalized = out.ReplyHi
+		}
+	}
+	return &out, nil
+}

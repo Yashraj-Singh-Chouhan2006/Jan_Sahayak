@@ -1,9 +1,11 @@
 # Technical Requirements Document (TRD): JanSahayak
 
 - **Project**: JanSahayak — Vernacular Voice-to-Form Welfare & Service Copilot
-- **Backend Stack**: Go `1.23+`, `go-chi/chi/v5`, `jackc/pgx/v5`, `pgvector-go`, `google.golang.org/genai`, `golang.org/x/sync/errgroup`
-- **Frontend Stack**: Next.js (App Router), React, TypeScript, Tailwind CSS, Web Speech API + `MediaRecorder`
-- **Data & AI Infrastructure**: Supabase (PostgreSQL + `pgvector` + Auth + Storage) & Google Gemini API
+- **Version**: 2.0 (Updated with Flutter UI, Groq LLM, Multi-Topic Memory, Native TTS, and Live Browser Streaming)
+- **Backend Stack**: Go `1.27+`, `go-chi/chi/v5`, `jackc/pgx/v5`, `pgvector-go`, `google.golang.org/genai`, `go-pdf/fpdf`, `golang.org/x/sync/errgroup`
+- **Primary Frontend Stack**: Flutter `3.38+` (Dart, Material 3, Web Speech API STT, MP3 TTS Audio, Responsive Desktop + Phone Mode) — *(with alternate Next.js 15 frontend in `frontend/`)*
+- **Live Browser Automation**: Node.js `playwright-core` (`playwright-companion/`) + Chrome Extension (`browser-extension/`)
+- **Data & AI Infrastructure**: Supabase (PostgreSQL + `pgvector` + Auth + Storage) / In-Memory RAG (`2,071` schemes, `13,644` chunks), **Groq Cloud (`openai/gpt-oss-120b`)**, Google Gemini API, and Ollama fallback
 
 ---
 
@@ -454,3 +456,27 @@ All `/api/v1/*` endpoints require `Authorization: Bearer <supabase_access_token>
 2. **Row-Level Ownership Enforcement in Go**: Every handler reads `claims.UserID` and `claims.Role` from `context.Context`. A `citizen` user can only access their own `citizen` record; a `csc_operator` can only access `citizens` where `managed_by_user_id = claims.UserID`.
 3. **Environment Safety**: All API keys (`GEMINI_API_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SUPABASE_JWT_SECRET`) stay strictly on the Go backend (`.env`). Next.js only receives `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and `NEXT_PUBLIC_API_BASE_URL`.
 4. **Configurable Model IDs**: Model names (`GEMINI_GENERATION_MODEL`, `GEMINI_EMBEDDING_MODEL`, `GEMINI_EMBEDDING_DIM`) live in `config.go` so upgrading Gemini models requires zero code changes.
+
+
+---
+
+## 9. v2.0 Architecture & API Additions (Implemented)
+
+### 9.1 Flutter Cross-Platform Frontend (`flutter_frontend/`)
+- **Material 3 Responsive Shell** (`lib/main.dart`, `lib/theme/app_theme.dart`): Adaptive `NavigationRail` (desktop/web) and `NavigationBar` (mobile), compact mobile header, citizen switcher, and 11-language selector.
+- **11-Language UI Localization** (`lib/l10n/app_strings.dart`): Dynamic localized strings for `hi-IN`, `en-IN`, `mr-IN`, `gu-IN`, `bn-IN`, `ta-IN`, `te-IN`, `kn-IN`, `pa-IN`, `ml-IN`, `or-IN`.
+- **Voice Input & Output** (`lib/services/voice_input_web.dart`, `lib/services/voice_output_web.dart`): Browser `SpeechRecognition` for live STT + `Audio` streaming from `GET /api/v1/voice/tts` with `speechSynthesis` fallback.
+
+### 9.2 Switchable AI Providers (`backend/internal/gemini/runtime.go`)
+- Priority order in `cmd/api/main.go`:
+  1. **Google Gemini** (`GEMINI_API_KEY`)
+  2. **Groq Cloud** (`GROQ_API_KEY`, default `openai/gpt-oss-120b` via `https://api.groq.com/openai/v1/chat/completions` JSON mode)
+  3. **Ollama** (`OLLAMA_BASE_URL`)
+  4. **Local Hybrid RAG Fallback** (`DemoFallbackClient` over 2,071 schemes / 13,644 chunks)
+- **Multi-Topic Memory Isolation** (`backend/internal/agent/topic_manager.go`, `orchestrator.go`): Archives `_problem_context`, `_intake_asked`, `_intake_answered`, and `_recommended_schemes` under `_topic_memories[prevSlug]` on topic pivots.
+
+### 9.3 Live Browser Streaming & Control Endpoints
+- **`GET /api/v1/voice/tts?lang=&text=`**: Streams synthesized `audio/mpeg` in the selected Indian language.
+- **`POST /api/v1/applications/{appId}/portal-session/launch`**: Spawns `playwright-companion/src/pmkisanRunner.mjs` with `plan.json`, `liveFrame.jpg`, and `controlEvents.jsonl`.
+- **`GET /api/v1/applications/{appId}/portal-session/frame`**: Streams live 5 FPS JPEG frames of the Playwright browser into the Flutter In-App Browser view.
+- **`POST /api/v1/applications/{appId}/portal-session/control`**: Queues `scroll` (`delta_y`) and `click` (`x`, `y`) events from Flutter into the active Playwright session.

@@ -54,6 +54,10 @@ func main() {
 				log.Printf("[startup] Gemini live active: gen=%s embed=%s (%dd)", genModel, embModel, cfg.GeminiEmbeddingDim)
 			}
 		}
+	} else if cfg.GroqAPIKey != "" {
+		gq := gemini.NewGroqClient(cfg.GroqAPIKey, cfg.GroqModel, fallbackAI)
+		switchableAI = gemini.NewSwitchableClient(gq, fallbackAI, true, "groq", cfg.GroqModel)
+		log.Printf("[startup] Groq live active: model=%s", cfg.GroqModel)
 	} else if cfg.OllamaBaseURL != "" {
 		ol := gemini.NewOllamaClient(cfg.OllamaBaseURL, cfg.OllamaModel, fallbackAI)
 		switchableAI = gemini.NewSwitchableClient(ol, fallbackAI, true, "ollama", cfg.OllamaModel)

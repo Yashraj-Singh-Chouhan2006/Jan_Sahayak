@@ -58,6 +58,7 @@ type MappedPortalField struct {
 type PortalSessionPlan struct {
 	ApplicationID           string                 `json:"application_id"`
 	SchemeSlug              string                 `json:"scheme_slug"`
+	SchemeNameEn            string                 `json:"scheme_name_en,omitempty"`
 	IntegrationMethod       string                 `json:"integration_method"`
 	IntegrationStatus       string                 `json:"integration_status"`
 	LiveDOMVerified         bool                   `json:"live_dom_verified"`

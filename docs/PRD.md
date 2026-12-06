@@ -1,9 +1,9 @@
 # Product Requirements Document (PRD): JanSahayak
 
 - **Product Name**: JanSahayak — Vernacular Voice-to-Form Welfare & Service Copilot
-- **Version**: 1.0 (Hackathon MVP + Architecture Blueprint)
-- **Date**: 2026-11-29
-- **Target Platforms**: Web (Mobile-First Responsive Citizen App + Desktop CSC Operator Dashboard)
+- **Version**: 2.0 (Flutter Multi-Language UI + Groq/Gemini Consultative Flow + In-App Live Browser)
+- **Date**: 2026-12-06
+- **Target Platforms**: Cross-Platform Flutter App (Web, Mobile Phone Mode, Windows Desktop) + Go Backend API + Playwright Companion
 
 ---
 
@@ -156,3 +156,20 @@ Hundreds of millions of eligible Indian citizens miss out on central and state w
 - Live production UIDAI Aadhaar biometric/OTP e-KYC (requires government AUA/KUA licensing)
 - Direct live scraping/RPA submission into captcha-protected production government portals (mocked cleanly behind `PortalSubmissionAdapter` for future API Setu / DigiLocker / UMANG integration)
 - Offline edge Whisper inference on feature phones / IVR telephony (future Twilio/Exotel voice-call adapter)
+
+
+---
+
+## 8. v2.0 Implemented Enhancements (Current Release)
+
+1. **Consultative Problem-to-Apply Journey**:
+   - Citizens can describe their life situation or problem naturally (e.g., *"मेरे पास दो बीघा जमीन है"*, *"Business shuru karna hai"*) without knowing scheme names.
+   - JanSahayak asks 2–3 targeted clarifying questions, evaluates eligibility across **2,071+ MyScheme records**, presents numbered scheme recommendations (`1, 2, 3...`), asks which scheme to apply for, and auto-fills the application upon selection (`"1 me apply kar do"` or 1-tap **Auto-Apply**).
+2. **Full 11-Language UI, Voice Input & Native MP3 Voice Output**:
+   - Flutter frontend (`flutter_frontend/`) includes a **Big Center Animated Mic Button** (Web Speech API STT), full UI localization across 11 Indian languages (`app_strings.dart`), and automatic natural **MP3 TTS playback** via `/api/v1/voice/tts`.
+   - AI responses are strictly in the selected target language without English/Hinglish mixing, kept short and to-the-point.
+3. **Multi-Topic Memory Isolation**:
+   - Switching between domains (e.g., Farmer → Education) archives prior topic context into `_topic_memories` so earlier schemes never bleed into new answers.
+4. **In-App Live Browser & Interactive Auto-Fill (Desktop + Phone Mode)**:
+   - Full-screen In-App Live Browser (`portal_assist_sheet.dart`) streams real-time Playwright browser frames with an animated orange mouse cursor (`#jansahayak-cursor`), visible search typing, 404 search fallback, auto-clicking "Apply" buttons, mouse-wheel scrolling, and tap/click forwarding.
+   - Responsive **Phone Mode** provides dedicated `Live Browser` and `Fields (N)` tabs so mobile users get full-screen visibility.

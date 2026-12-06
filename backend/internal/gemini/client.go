@@ -404,7 +404,11 @@ CONVERSATIONAL & GENERATIVE GUIDELINES:
 2. TOPIC SWITCHING & ISOLATION: TargetSchemeSlugs shows the active target scheme(s) for THIS turn. If TopicSwitched=true, focus STRICTLY on TargetSchemeSlugs using RetrievedChunks and NEVER drag facts or rules from an earlier abandoned scheme into the new answer.
    - If IsComparison=true: compare EVERY scheme in TargetSchemeSlugs side-by-side (Benefits, Eligibility, Required Documents, Key Differences) and include ALL compared schemes in matched_schemes with genuine citations.
    - If IsBroadDiscovery=true: present 2–4 matching schemes concisely and ask ONE clear clarification question to let the citizen choose one.
-3. PRELIMINARY vs OFFICIAL ELIGIBILITY: Clearly treat profile/vault checks as preliminary guidance only (say "Based on preliminary profile checks..." and note final official eligibility is verified by the respective government portal). Never fabricate rules not supported by RetrievedChunks.
+3. CONSULTATIVE PROBLEM-TO-APPLY FLOW:
+   - Step A (Listen & Clarify): If the citizen describes their personal situation, problem, or need WITHOUT naming a specific scheme (e.g., "meri fasal kharab ho gayi", "business shuru karna hai", "ghar banana hai", "ilaj ke paise nahi") and key eligibility details (occupation/need, approximate annual income, age/category) are missing from Vault.ProfileData and CollectedAnswers, warmly acknowledge their situation and ask 2-3 short, empathetic clarifying questions in follow_up_questions (intent="DISCOVER", should_autofill=false).
+   - Step B (Recommend & Ask Which to Apply): Once you understand their situation (or when IsBroadDiscovery=true), recommend the top 2-4 best matching schemes in matched_schemes with clear benefit summaries, and EXPLICITLY ask which scheme they want to apply for ("आप इनमें से किस योजना में आवेदन (apply) करना चाहते हैं?" / "Which of these schemes should I apply for?").
+   - Step C (Auto-Apply on Selection): When the citizen chooses one of the recommended schemes (by name, number like "1" / "pehli wali" / "second", or "apply in X"), set intent="APPLY_SCHEME", target_scheme_slug="<chosen-slug>", and should_autofill=true so JanSahayak auto-fills the application immediately.
+4. PRELIMINARY vs OFFICIAL ELIGIBILITY: Clearly treat profile/vault checks as preliminary guidance only (say "Based on preliminary profile checks..." and note final official eligibility is verified by the respective government portal). Never fabricate rules not supported by RetrievedChunks.
 4. HANDLING CONFUSING OR PARTIAL ANSWERS: Never guess an unconfirmed Yes/No answer into extracted_answers when unsure; explain official exclusions/exceptions from RetrievedChunks and ask ONE crisp question.
 5. OUT-OF-BOUNDS GUARDRAIL: If unrelated to government schemes/benefits/documents (e.g. weather, cricket, jokes, cooking, code) AND not a follow-up, DO NOT repeat a previous scheme! Set intent="OUT_OF_SCOPE", target_scheme_slug="", matched_schemes=[], follow_up_questions=[], should_autofill=false, and reply warmly in %s.
 6. STRICT MULTILINGUAL FIDELITY: Respond naturally and completely in %s (%s). NEVER fall back silently to English when another supported language is requested, and preserve exact rupee figures, percentages, ages, dates, and official scheme names verbatim.
@@ -610,8 +614,15 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 		}, nil
 	}
 
-	// 2. Out-of-bounds detection! Never hijack unrelated questions into a previous scheme.
-	if !input.IsContinuation && len(input.TargetSchemeSlugs) == 0 && input.ActiveSchemeSlug == "" && isOutOfBoundsQuery(input.Transcript, input.RetrievedChunks) {
+	intakeAsked, _ := input.CollectedAnswers["_intake_asked"].(bool)
+	hasRecommended := isSliceNonEmpty(input.CollectedAnswers["_recommended_schemes"])
+
+	// 2. Out-of-bounds detection! Never hijack unrelated questions into a previous scheme,
+	//    but NEVER mark a citizen's personal situation/problem statement as out-of-scope.
+	isProblemStatement := len(input.TargetSchemeSlugs) == 0 && input.ActiveSchemeSlug == "" &&
+		!isConsultativeNonWelfare(low, input.Transcript) && isConsultativeProblemQuery(low, input.Transcript)
+
+	if !input.IsContinuation && !isProblemStatement && !intakeAsked && len(input.TargetSchemeSlugs) == 0 && input.ActiveSchemeSlug == "" && isOutOfBoundsQuery(input.Transcript, input.RetrievedChunks) {
 		return buildOutOfScopeOutput(langSpec.Code, input.Transcript), nil
 	}
 
@@ -663,6 +674,19 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 			// Odia
 			"ଯୋଗ୍ୟତା", "ସୂଚନା", "କହନ୍ତୁ", "ଯୋଜନା",
 		}))
+
+	isProblemIntake := isProblemStatement && !isApplyIntent && !isQuestion && !isDiscovery
+
+	if isProblemIntake && !intakeAsked {
+		return buildConsultativeIntakeOutput(langSpec.Code, input, extracted), nil
+	}
+	if intakeAsked && len(input.TargetSchemeSlugs) == 0 && input.ActiveSchemeSlug == "" && !isApplyIntent {
+		parseConsultativeAnswers(input.Transcript, extracted)
+		return buildDiscoveryOutput(langSpec.Code, input, extracted), nil
+	}
+	if hasRecommended && len(input.TargetSchemeSlugs) == 1 && input.TargetSchemeSlugs[0] != "" && !isQuestion {
+		isApplyIntent = true
+	}
 
 	if isDiscovery {
 		return buildDiscoveryOutput(langSpec.Code, input, extracted), nil
@@ -762,7 +786,7 @@ func (d *DemoFallbackClient) RunAgentTurn(_ context.Context, input AgentPromptIn
 	shouldAutofill := false
 	if isApplyIntent || input.ActiveSchemeSlug != "" || len(extracted) > 0 {
 		intent = "APPLY_SCHEME"
-		if len(followUps) == 0 {
+		if len(followUps) == 0 || isApplyIntent {
 			shouldAutofill = true
 		}
 	}
@@ -800,6 +824,7 @@ func isOutOfBoundsQuery(transcript string, chunks []models.SchemeChunk) bool {
 		"ladli", "लाड़ली", "mudra", "मुद्रा", "awas", "आवास", "subsidy", "loan", "लोन", "ऋण",
 		"benefit", "eligible", "eligibility", "exclusion", "excluded", "document", "aadhaar",
 		"ration", "samagra", "caste", "income", "apply", "अप्लाई", "आवेदन",
+		"zameen", "जमीन", "ज़मीन", "bigha", "बीघा", "acre", "एकड़", "hectare", "हेक्टेयर", "khet", "खेत",
 		"farmer", "woman", "widow", "disability", "divyang", "disabled", "fish", "matsya", "solar", "msme",
 		"student", "education", "vishwakarma", "sukanya", "ujjwala", "dairy", "insurance", "bima",
 		"skill", "training", "entrepreneur", "artisan", "housing", "health", "hospital",
@@ -972,11 +997,12 @@ func buildDiscoveryOutput(langCode string, input AgentPromptInput, extracted map
 	var summaryLines []string
 
 	// Prefer schemes matched by RAG chunks first across all 2,066 schemes!
+	mergedFacts := mergeFactMaps(input.Vault.ProfileData, input.CollectedAnswers, extracted)
 	for _, sc := range input.CandidateSchemes {
 		if sc.StateCode != "ALL" && input.Vault.StateCode != "" && input.Vault.StateCode != "ALL" && sc.StateCode != input.Vault.StateCode {
 			continue
 		}
-		if reason, _ := checkDeterministicExclusion(&sc, input.Vault.ProfileData); reason != "" {
+		if reason, _ := checkDeterministicExclusion(&sc, mergedFacts); reason != "" {
 			continue
 		}
 		var sat, miss []string
@@ -1002,24 +1028,18 @@ func buildDiscoveryOutput(langCode string, input AgentPromptInput, extracted map
 			MissingDocs:            miss,
 			Citations:              collectCitations(input.RetrievedChunks, sc.Slug, 2),
 		})
-		summaryLines = append(summaryLines, fmt.Sprintf("• %s: %s", sc.NameEn, sc.BenefitSummaryEn))
+		summaryLines = append(summaryLines, fmt.Sprintf("%d. %s: %s", len(matched), sc.NameEn, sc.BenefitSummaryEn))
 		if len(matched) >= 4 {
 			break
 		}
 	}
 
 	listStr := strings.Join(summaryLines, "\n")
-	replyEn := fmt.Sprintf("Hi %s! Based on a preliminary check of your Vault (%s) and 2,066+ MyScheme records, here are the most relevant options:\n%s\n\nWhich scheme would you like me to explain in detail or check eligibility for?",
+	replyEn := fmt.Sprintf("Hi %s! Based on your situation, Vault (%s), and 2,066+ MyScheme records, here are the best matching government schemes for you:\n%s\n\nWhich of these schemes should I apply for? (Just say the scheme name or number like '1' or 'first')",
 		input.Vault.FullName, strings.Join(input.Vault.UploadedDocTypes, ", "), listStr)
-	replyHi := fmt.Sprintf("नमस्ते %s जी! आपके वॉल्ट (%s) और 2,066+ MyScheme योजनाओं की प्रारंभिक जांच के आधार पर सबसे उपयुक्त विकल्प:\n%s\n\nकृपया बताएं आप इनमें से किस योजना के लाभ, पात्रता या दस्तावेज़ विस्तार से जानना चाहते हैं?",
+	replyHi := fmt.Sprintf("नमस्ते %s जी! आपकी स्थिति, वॉल्ट (%s) और 2,066+ MyScheme योजनाओं की जांच के आधार पर आपके लिए सबसे उपयुक्त सरकारी योजनाएं ये हैं:\n%s\n\nबताएं, इनमें से किस योजना में मैं आपका आवेदन (apply) कर दूं? (योजना का नाम या नंबर 1, 2, 3 बोलें)",
 		input.Vault.FullName, strings.Join(input.Vault.UploadedDocTypes, ", "), listStr)
-	replyLoc := i18n.LocalizeGeneralReply(langCode, replyHi, replyEn)
-	if len(matched) > 1 {
-		// Re-use clean clarification phrasing in selected language when multiple matches fit
-		if langCode != "hi-IN" && langCode != "en-IN" {
-			replyLoc = i18n.LocalizeNativeFraming(langCode, matched[0].Slug, input.Vault.FullName, matched[0].NameEn, replyHi, replyEn, listStr, nil, nil)
-		}
-	}
+	replyLoc := localizeDiscoveryReply(langCode, input.Vault.FullName, listStr, replyHi, replyEn)
 
 	return &AgentLLMOutput{
 		Intent:           "DISCOVER",
@@ -1033,12 +1053,184 @@ func buildDiscoveryOutput(langCode string, input AgentPromptInput, extracted map
 		FollowUpQuestions: []models.FollowUpQuestion{
 			{
 				FieldKey:          "clarify_scheme",
-				QuestionEn:        "Which of the above schemes would you like to inspect or apply for?",
-				QuestionHi:        "आप इनमें से किस योजना की जानकारी या आवेदन करना चाहते हैं?",
-				QuestionLocalized: i18n.LocalizeGeneralReply(langCode, "आप इनमें से किस योजना की जानकारी या आवेदन करना चाहते हैं?", "Which of the above schemes would you like to inspect or apply for?"),
+				QuestionEn:        "Which of the above schemes should I apply for? (Say the name or number 1, 2, 3)",
+				QuestionHi:        "मैं इनमें से किस योजना में आवेदन (apply) करूं? (नाम या नंबर 1, 2, 3 बताएं)",
+				QuestionLocalized: i18n.LocalizeGeneralReply(langCode, "मैं इनमें से किस योजना में आवेदन (apply) करूं? (नाम या नंबर 1, 2, 3 बताएं)", "Which of the above schemes should I apply for? (Say the name or number 1, 2, 3)"),
 				AnswerType:        "string",
 			},
 		},
+	}
+}
+
+func isSliceNonEmpty(v any) bool {
+	if v == nil {
+		return false
+	}
+	switch s := v.(type) {
+	case []string:
+		return len(s) > 0
+	case []any:
+		return len(s) > 0
+	default:
+		return false
+	}
+}
+
+func isConsultativeNonWelfare(low, raw string) bool {
+	nonWelfareSignals := []string{
+		"weather", "temperature", "rain", "mausam", "मौसम", "cricket", "football", "ipl", "score",
+		"movie", "song", "joke", "poem", "story", "python", "javascript", "java code",
+		"capital of", "prime minister of", "president of", "who won", "stock price",
+		"bitcoin", "crypto", "recipe", "cook", "biryani", "math", "solve ", "translate ",
+		"virat kohli", "how are you", "kaise ho", "कैसे हो",
+		"iphone", "screen repair", "train ticket", "flight ticket", "zomato", "swiggy", "netflix",
+	}
+	for _, nw := range nonWelfareSignals {
+		if strings.Contains(low, nw) || strings.Contains(raw, nw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isConsultativeProblemQuery(low, raw string) bool {
+	markers := []string{
+		"problem", "pareshan", "pareshani", "samasya", "madad", "help me", "need help",
+		"kya karu", "kya karun", "kya milega", "garib", "gareeb", "berozgar", "job nahi", "kaam nahi",
+		"fasal", "kheti", "kisan", "zameen", "bigha", "acre", "hectare", "khet", "sinchai",
+		"ilaj", "bimari", "hospital", "dawai", "ghar", "makan", "kaccha", "chhat",
+		"business", "dukan", "vyapar", "rozgar", "loan", "karz", "padhai", "school", "college", "beti",
+		"shaadi", "pension", "vidhwa", "divyang", "majdoor", "mazdoor", "shramik", "parivar", "aay", "kamai",
+		"mere paas", "main ek", "meri umar", "i have ", "i am ",
+		"समस्या", "परेशान", "मदद", "सहायता", "फसल", "खेती", "जमीन", "ज़मीन", "बीघा", "एकड़", "हेक्टेयर", "खेत",
+		"इलाज", "बीमारी", "घर", "मकान", "कच्चा", "रोजगार", "बेरोजगार", "व्यापार", "दुकान", "पढ़ाई", "बेटी",
+		"पेंशन", "मजदूर", "गरीब", "परिवार", "आय", "कमाई", "मेरे पास", "मैं एक", "मेरी उम्र", "मुझे ",
+	}
+	for _, m := range markers {
+		if strings.Contains(low, m) || strings.Contains(raw, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func buildConsultativeIntakeOutput(langCode string, input AgentPromptInput, extracted map[string]any) *AgentLLMOutput {
+	extracted["_intake_asked"] = true
+	extracted["_problem_context"] = input.Transcript
+
+	questions := []models.FollowUpQuestion{
+		{
+			FieldKey:          "occupation_or_need",
+			QuestionEn:        "What is your primary occupation or main need (e.g., farming, small business, housing, medical treatment, education)?",
+			QuestionHi:        "आपका मुख्य काम/व्यवसाय या ज़रूरत क्या है (जैसे खेती, छोटा व्यवसाय, घर, इलाज, या पढ़ाई)?",
+			QuestionLocalized: i18n.LocalizeGeneralReply(langCode, "आपका मुख्य काम/व्यवसाय या ज़रूरत क्या है (जैसे खेती, छोटा व्यवसाय, घर, इलाज, या पढ़ाई)?", "What is your primary occupation or main need (e.g., farming, small business, housing, medical treatment, education)?"),
+			AnswerType:        "string",
+		},
+		{
+			FieldKey:          "annual_income",
+			QuestionEn:        "Roughly what is your family's annual income (and do you hold a BPL/Ration card)?",
+			QuestionHi:        "आपके परिवार की सालाना आय लगभग कितनी है (और क्या आपके पास BPL/राशन कार्ड है)?",
+			QuestionLocalized: i18n.LocalizeGeneralReply(langCode, "आपके परिवार की सालाना आय लगभग कितनी है (और क्या आपके पास BPL/राशन कार्ड है)?", "Roughly what is your family's annual income (and do you hold a BPL/Ration card)?"),
+			AnswerType:        "string",
+		},
+		{
+			FieldKey:          "age_and_category",
+			QuestionEn:        "What is your age and category (General / OBC / SC / ST)?",
+			QuestionHi:        "आपकी उम्र और वर्ग (General / OBC / SC / ST) क्या है?",
+			QuestionLocalized: i18n.LocalizeGeneralReply(langCode, "आपकी उम्र और वर्ग (General / OBC / SC / ST) क्या है?", "What is your age and category (General / OBC / SC / ST)?"),
+			AnswerType:        "string",
+		},
+	}
+
+	replyHi := fmt.Sprintf("मैं आपकी स्थिति समझ गया, %s जी। आपको सबसे सही सरकारी योजनाएं सुझाने और आवेदन तैयार करने के लिए बस 2-3 छोटे सवाल बताइए:\n1. %s\n2. %s\n3. %s",
+		input.Vault.FullName, questions[0].QuestionHi, questions[1].QuestionHi, questions[2].QuestionHi)
+	replyEn := fmt.Sprintf("I understand your situation, %s. Before I recommend the best government schemes and help you apply, please answer 2-3 quick questions:\n1. %s\n2. %s\n3. %s",
+		input.Vault.FullName, questions[0].QuestionEn, questions[1].QuestionEn, questions[2].QuestionEn)
+	replyLoc := localizeIntakeReply(langCode, input.Vault.FullName, replyHi, replyEn)
+
+	return &AgentLLMOutput{
+		Intent:            "DISCOVER",
+		TargetSchemeSlug:  "",
+		ReplyLocalized:    replyLoc,
+		ReplyHi:           replyHi,
+		ReplyEn:           replyEn,
+		SpeechText:        replyLoc,
+		ExtractedAnswers:  extracted,
+		FollowUpQuestions: questions,
+	}
+}
+
+func localizeIntakeReply(langCode, name, replyHi, replyEn string) string {
+	switch i18n.NormalizeLanguage(langCode).Code {
+	case "hi-IN":
+		return replyHi
+	case "en-IN":
+		return replyEn
+	case "mr-IN":
+		return fmt.Sprintf("मी तुमची परिस्थिती समजून घेतली, %s जी. सर्वोत्तम सरकारी योजना सुचवण्यासाठी कृपया 3 छोटे प्रश्न सांगा:\n1. तुमचा मुख्य व्यवसाय किंवा गरज काय आहे (शेती, व्यवसाय, घर, उपचार, शिक्षण)?\n2. तुमच्या कुटुंबाचे वार्षिक उत्पन्न अंदाजे किती आहे (आणि रेशन/BPL कार्ड आहे का)?\n3. तुमचे वय आणि वर्ग (General / OBC / SC / ST) काय आहे?", name)
+	case "gu-IN":
+		return fmt.Sprintf("હું તમારી પરિસ્થિતિ સમજ્યો, %s જી. શ્રેષ્ઠ સરકારી યોજનાઓ સૂચવવા માટે કૃપા કરીને 3 ટૂંકા પ્રશ્નોના જવાબ આપો:\n1. તમારો મુખ્ય વ્યવસાય કે જરૂરિયાત શું છે (ખેતી, વેપાર, ઘર, સારવાર, શિક્ષણ)?\n2. તમારા પરિવારની વાર્ષિક આવક અંદાજે કેટલી છે (અને BPL/રેશન કાર્ડ છે)?\n3. તમારી ઉંમર અને વર્ગ (General / OBC / SC / ST) શું છે?", name)
+	case "bn-IN":
+		return fmt.Sprintf("আমি আপনার পরিস্থিতি বুঝতে পেরেছি, %s। সেরা সরকারি প্রকল্প জানাতে দয়া করে ৩টি ছোট প্রশ্নের উত্তর দিন:\n1. আপনার প্রধান পেশা বা প্রয়োজন কী (কৃষি, ব্যবসা, বাড়ি, চিকিৎসা, শিক্ষা)?\n2. আপনার পরিবারের বার্ষিক আয় আনুমানিক কত (এবং BPL/রেশন কার্ড আছে কি)?\n3. আপনার বয়স ও বিভাগ (General / OBC / SC / ST) কী?", name)
+	case "ta-IN":
+		return fmt.Sprintf("உங்கள் சூழ்நிலையை புரிந்துகொண்டேன், %s. சிறந்த அரசு திட்டங்களைப் பரிந்துரைக்க 3 சிறிய கேள்விகளுக்கு பதிலளிக்கவும்:\n1. உங்கள் முக்கிய தொழில் அல்லது தேவை என்ன (விவசாயம், தொழில், வீடு, மருத்துவம், கல்வி)?\n2. உங்கள் குடும்ப ஆண்டு வருமானம் எவ்வளவு (BPL/ரேஷன் கார்டு உள்ளதா)?\n3. உங்கள் வயது மற்றும் பிரிவு (General / OBC / SC / ST) என்ன?", name)
+	case "te-IN":
+		return fmt.Sprintf("మీ పరిస్థితి నాకు అర్థమైంది, %s గారు. ఉత్తమ ప్రభుత్వ పథకాలను సూచించడానికి దయచేసి 3 చిన్న ప్రశ్నలకు సమాధానం ఇవ్వండి:\n1. మీ ప్రధాన వృత్తి లేదా అవసరం ఏమిటి (వ్యవసాయం, వ్యాపారం, ఇల్లు, వైద్యం, చదువు)?\n2. మీ కుటుంబ వార్షిక ఆదాయం సుమారు ఎంత (BPL/రేషన్ కార్డు ఉందా)?\n3. మీ వయస్సు మరియు వర్గం (General / OBC / SC / ST) ఏమిటి?", name)
+	case "kn-IN":
+		return fmt.Sprintf("ನಿಮ್ಮ ಪರಿಸ್ಥಿತಿ ಅರ್ಥವಾಯಿತು, %s. ಉತ್ತಮ ಸರ್ಕಾರಿ ಯೋಜನೆಗಳನ್ನು ಸೂಚಿಸಲು ದಯವಿಟ್ಟು 3 ಚಿಕ್ಕ ಪ್ರಶ್ನೆಗಳಿಗೆ ಉತ್ತರಿಸಿ:\n1. ನಿಮ್ಮ ಮುಖ್ಯ ವೃತ್ತಿ ಅಥವಾ ಅಗತ್ಯ ಏನು (ಕೃಷಿ, ವ್ಯಾಪಾರ, ಮನೆ, ಚಿಕಿತ್ಸೆ, ಶಿಕ್ಷಣ)?\n2. ನಿಮ್ಮ ಕುಟುಂಬದ ವಾರ್ಷಿಕ ಆದಾಯ ಎಷ್ಟು (BPL/ರೇಷನ್ ಕಾರ್ಡ್ ಇದೆಯೇ)?\n3. ನಿಮ್ಮ ವಯಸ್ಸು ಮತ್ತು ವರ್ಗ (General / OBC / SC / ST) ಯಾವುದು?", name)
+	case "pa-IN":
+		return fmt.Sprintf("ਮੈਂ ਤੁਹਾਡੀ ਸਥਿਤੀ ਸਮਝ ਗਿਆ ਹਾਂ, %s ਜੀ। ਸਭ ਤੋਂ ਵਧੀਆ ਸਰਕਾਰੀ ਸਕੀਮਾਂ ਦੱਸਣ ਲਈ ਕਿਰਪਾ ਕਰਕੇ 3 ਛੋਟੇ ਸਵਾਲਾਂ ਦੇ ਜਵਾਬ ਦਿਓ:\n1. ਤੁਹਾਡਾ ਮੁੱਖ ਕੰਮ ਜਾਂ ਲੋੜ ਕੀ ਹੈ (ਖੇਤੀ, ਵਪਾਰ, ਘਰ, ਇਲਾਜ, ਪੜ੍ਹਾਈ)?\n2. ਤੁਹਾਡੇ ਪਰਿਵਾਰ ਦੀ ਸਾਲਾਨਾ ਆਮਦਨ ਲਗਭਗ ਕਿੰਨੀ ਹੈ (ਅਤੇ BPL/ਰਾਸ਼ਨ ਕਾਰਡ ਹੈ)?\n3. ਤੁਹਾਡੀ ਉਮਰ ਅਤੇ ਵਰਗ (General / OBC / SC / ST) ਕੀ ਹੈ?", name)
+	case "ml-IN":
+		return fmt.Sprintf("നിങ്ങളുടെ സാഹചര്യം എനിക്ക് മനസ്സിലായി, %s. മികച്ച സർക്കാർ പദ്ധതികൾ നിർദ്ദേശിക്കാൻ 3 ചെറിയ ചോദ്യങ്ങൾക്ക് മറുപടി നൽകൂ:\n1. നിങ്ങളുടെ പ്രധാന തൊഴിൽ അല്ലെങ്കിൽ ആവശ്യം എന്താണ് (കൃഷി, ബിസിനസ്സ്, വീട്, ചികിത്സ, വിദ്യാഭ്യാസം)?\n2. കുടുംബത്തിന്റെ വാർഷിക വരുമാനം എത്രയാണ് (BPL/റേഷൻ കാർഡ് ഉണ്ടോ)?\n3. നിങ്ങളുടെ പ്രായവും വിഭാഗവും (General / OBC / SC / ST) എന്താണ്?", name)
+	case "or-IN":
+		return fmt.Sprintf("ମୁଁ ଆପଣଙ୍କ ପରିସ୍ଥିତି ବୁଝିପାରିଛି, %s। ଶ୍ରେଷ୍ଠ ସରକାରୀ ଯୋଜନା ଜଣାଇବା ପାଇଁ ଦୟାକରି 3ଟି ଛୋଟ ପ୍ରଶ୍ନର ଉତ୍ତର ଦିଅନ୍ତୁ:\n1. ଆପଣଙ୍କ ମୁଖ୍ୟ ବୃତ୍ତି ବା ଆବଶ୍ୟକତା କ'ଣ (ଚାଷ, ବ୍ୟବସାୟ, ଘର, ଚିକିତ୍ସା, ଶିକ୍ଷା)?\n2. ଆପଣଙ୍କ ପରିବାରର ବାର୍ଷିକ ଆୟ ପ୍ରାୟ କେତେ (ଏବଂ BPL/ରାସନ କାର୍ଡ ଅଛି କି)?\n3. ଆପଣଙ୍କ ବୟସ ଏବଂ ବର୍ଗ (General / OBC / SC / ST) କ'ଣ?", name)
+	default:
+		return replyHi
+	}
+}
+
+func localizeDiscoveryReply(langCode, name, listStr, replyHi, replyEn string) string {
+	switch i18n.NormalizeLanguage(langCode).Code {
+	case "hi-IN":
+		return replyHi
+	case "en-IN":
+		return replyEn
+	case "mr-IN":
+		return fmt.Sprintf("नमस्कार %s जी! तुमच्या परिस्थितीवर आधारित सर्वोत्तम सरकारी योजना:\n%s\n\nयापैकी कोणत्या योजनेत मी तुमचा अर्ज (apply) करू? (योजनेचे नाव किंवा 1, 2, 3 सांगा)", name, listStr)
+	case "gu-IN":
+		return fmt.Sprintf("નમસ્તે %s જી! તમારી પરિસ્થિતિ મુજબ શ્રેષ્ઠ સરકારી યોજનાઓ:\n%s\n\nઆમાંથી કઈ યોજનામાં હું તમારી અરજી (apply) કરું? (યોજનાનું નામ અથવા 1, 2, 3 બોલો)", name, listStr)
+	case "bn-IN":
+		return fmt.Sprintf("নমস্কার %s! আপনার পরিস্থিতির ভিত্তিতে সেরা সরকারি প্রকল্পগুলি:\n%s\n\nএর মধ্যে কোন প্রকল্পে আমি আবেদন (apply) করব? (নাম বা 1, 2, 3 বলুন)", name, listStr)
+	case "ta-IN":
+		return fmt.Sprintf("வணக்கம் %s! உங்கள் சூழ்நிலைக்கு ஏற்ற சிறந்த அரசு திட்டங்கள்:\n%s\n\nஇவற்றில் எந்த திட்டத்தில் நான் விண்ணப்பிக்க (apply) வேண்டும்? (பெயர் அல்லது 1, 2, 3 சொல்லுங்கள்)", name, listStr)
+	case "te-IN":
+		return fmt.Sprintf("నమస్కారం %s గారు! మీ పరిస్థితికి తగిన ఉత్తమ ప్రభుత్వ పథకాలు:\n%s\n\nవీటిలో ఏ పథకానికి నేను దరఖాస్తు (apply) చేయాలి? (పేరు లేదా 1, 2, 3 చెప్పండి)", name, listStr)
+	case "kn-IN":
+		return fmt.Sprintf("ನಮಸ್ಕಾರ %s! ನಿಮ್ಮ ಪರಿಸ್ಥಿತಿಗೆ ಸೂಕ್ತವಾದ ಸರ್ಕಾರಿ ಯೋಜನೆಗಳು:\n%s\n\nಇವುಗಳಲ್ಲಿ ಯಾವ ಯೋಜನೆಗೆ ನಾನು ಅರ್ಜಿ (apply) ಸಲ್ಲಿಸಲಿ? (ಹೆಸರು ಅಥವಾ 1, 2, 3 ಹೇಳಿ)", name, listStr)
+	case "pa-IN":
+		return fmt.Sprintf("ਸਤ ਸ੍ਰੀ ਅਕਾਲ %s ਜੀ! ਤੁਹਾਡੀ ਸਥਿਤੀ ਮੁਤਾਬਕ ਸਭ ਤੋਂ ਵਧੀਆ ਸਰਕਾਰੀ ਸਕੀਮਾਂ:\n%s\n\nਇਨ੍ਹਾਂ ਵਿੱਚੋਂ ਕਿਸ ਸਕੀਮ ਵਿੱਚ ਮੈਂ ਅਪਲਾਈ ਕਰਾਂ? (ਨਾਮ ਜਾਂ 1, 2, 3 ਬੋਲੋ)", name, listStr)
+	case "ml-IN":
+		return fmt.Sprintf("നമസ്കാരം %s! നിങ്ങളുടെ സാഹചര്യത്തിന് അനുയോജ്യമായ മികച്ച സർക്കാർ പദ്ധതികൾ:\n%s\n\nഇവയിൽ ഏത് പദ്ധതിയിലേക്കാണ് ഞാൻ അപേക്ഷ (apply) നൽകേണ്ടത്? (പേര് അല്ലെങ്കിൽ 1, 2, 3 പറയൂ)", name, listStr)
+	case "or-IN":
+		return fmt.Sprintf("ନମସ୍କାର %s! ଆପଣଙ୍କ ପରିସ୍ଥିତି ଅନୁଯାୟୀ ଶ୍ରେଷ୍ଠ ସରକାରୀ ଯୋଜନା:\n%s\n\nଏଥିମଧ୍ୟରୁ କେଉଁ ଯୋଜନାରେ ମୁଁ ଆବେଦନ (apply) କରିବି? (ନାମ କିମ୍ବା 1, 2, 3 କୁହନ୍ତୁ)", name, listStr)
+	default:
+		return replyHi
+	}
+}
+
+func parseConsultativeAnswers(transcript string, extracted map[string]any) {
+	low := strings.ToLower(transcript)
+	extracted["_intake_answered"] = true
+	extracted["situation_details"] = transcript
+	if strings.Contains(low, "kisan") || strings.Contains(low, "farm") || strings.Contains(transcript, "किसान") || strings.Contains(transcript, "खेती") {
+		extracted["occupation"] = "farmer"
+	} else if strings.Contains(low, "business") || strings.Contains(low, "dukan") || strings.Contains(transcript, "व्यापार") {
+		extracted["occupation"] = "small_business"
+	} else if strings.Contains(low, "student") || strings.Contains(low, "padhai") || strings.Contains(transcript, "पढ़ाई") {
+		extracted["occupation"] = "student"
+	}
+	if strings.Contains(low, "bpl") || strings.Contains(low, "ration") || strings.Contains(transcript, "बीपीएल") {
+		extracted["bpl_card"] = true
 	}
 }
 
@@ -1201,12 +1393,22 @@ func handleNuancedFollowUp(langCode, slug string, input AgentPromptInput, extrac
 		if slug != "" {
 			matched = []models.MatchedSchemeResult{
 				{
-					Slug:                   slug,
-					NameEn:                 nameEn,
-					NameHi:                 nameHi,
-					Verdict:                "NEEDS_INFO",
-					BenefitSummaryEn:       func() string { if scheme != nil { return scheme.BenefitSummaryEn }; return "" }(),
-					BenefitSummaryHi:       func() string { if scheme != nil { return scheme.BenefitSummaryHi }; return "" }(),
+					Slug:    slug,
+					NameEn:  nameEn,
+					NameHi:  nameHi,
+					Verdict: "NEEDS_INFO",
+					BenefitSummaryEn: func() string {
+						if scheme != nil {
+							return scheme.BenefitSummaryEn
+						}
+						return ""
+					}(),
+					BenefitSummaryHi: func() string {
+						if scheme != nil {
+							return scheme.BenefitSummaryHi
+						}
+						return ""
+					}(),
 					SatisfiedDocsFromVault: input.Vault.UploadedDocTypes,
 					Citations:              collectCitations(input.RetrievedChunks, slug, 2),
 				},

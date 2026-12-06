@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	recentSchemesKey = "_recent_schemes"
-	lastLanguageKey  = "_last_language"
+	recentSchemesKey      = "_recent_schemes"
+	lastLanguageKey       = "_last_language"
+	recommendedSchemesKey = "_recommended_schemes"
 )
 
 // TopicResolution captures how a user utterance resolves conversational scheme context.
@@ -41,6 +42,11 @@ func ResolveTopicContext(transcript, currentActive string, collected map[string]
 	}
 
 	explicitSlugs := rag.DetectExplicitSchemeSlugs(transcript)
+	if len(explicitSlugs) == 0 && currentActive == "" {
+		if selected := ResolveRecommendedSelection(transcript, collected); selected != "" {
+			explicitSlugs = []string{selected}
+		}
+	}
 	isCompare := isComparisonRequest(transcript, len(explicitSlugs))
 	isReturn := isReturnToEarlierRequest(transcript)
 	isBroad := len(explicitSlugs) == 0 && !isCompare && isBroadAmbiguousCategoryQuery(transcript)
@@ -149,6 +155,92 @@ func RecordSchemeHistory(collected map[string]any, activeSlug string) {
 		}
 	}
 	collected[recentSchemesKey] = updated
+}
+
+// RecordRecommendedSchemes stores the ordered list of scheme slugs recommended to the citizen
+// so ordinal replies ("1", "pehli wali", "second") can resolve to the chosen scheme.
+func RecordRecommendedSchemes(collected map[string]any, slugs []string) {
+	if collected == nil || len(slugs) == 0 {
+		return
+	}
+	clean := make([]string, 0, len(slugs))
+	seen := make(map[string]bool, len(slugs))
+	for _, s := range slugs {
+		if s != "" && !seen[s] {
+			seen[s] = true
+			clean = append(clean, s)
+		}
+	}
+	if len(clean) > 0 {
+		collected[recommendedSchemesKey] = clean
+	}
+}
+
+// ResolveRecommendedSelection maps ordinal or selection replies ("1", "pehli wali", "second")
+// to a previously recommended scheme slug.
+func ResolveRecommendedSelection(transcript string, collected map[string]any) string {
+	recs := getStringSliceFromMap(collected, recommendedSchemesKey)
+	if len(recs) == 0 {
+		return ""
+	}
+	low := strings.ToLower(strings.TrimSpace(transcript))
+	idx := -1
+	switch {
+	case containsAnyTokenOrPhrase(low, []string{"1", "1st", "first", "pehli", "pehla", "pahli", "pahla", "पहली", "पहला", "एक"}):
+		idx = 0
+	case containsAnyTokenOrPhrase(low, []string{"2", "2nd", "second", "doosri", "dusri", "doosra", "dusra", "दूसरी", "दूसरा", "दो"}):
+		idx = 1
+	case containsAnyTokenOrPhrase(low, []string{"3", "3rd", "third", "teesri", "tisri", "teesra", "तीसरी", "तीसरा", "तीन"}):
+		idx = 2
+	case containsAnyTokenOrPhrase(low, []string{"4", "4th", "fourth", "chauthi", "chautha", "चौथी", "चौथा", "चार"}):
+		idx = 3
+	}
+	if idx >= 0 && idx < len(recs) {
+		return recs[idx]
+	}
+	return ""
+}
+
+func containsAnyTokenOrPhrase(low string, candidates []string) bool {
+	words := strings.Fields(strings.NewReplacer(",", " ", ".", " ", "!", " ", "?", " ").Replace(low))
+	wordSet := make(map[string]bool, len(words))
+	for _, w := range words {
+		wordSet[w] = true
+	}
+	for _, c := range candidates {
+		if strings.Contains(c, " ") {
+			if strings.Contains(low, c) {
+				return true
+			}
+		} else if wordSet[c] {
+			return true
+		}
+	}
+	return false
+}
+
+func getStringSliceFromMap(collected map[string]any, key string) []string {
+	if collected == nil {
+		return nil
+	}
+	raw, ok := collected[key]
+	if !ok || raw == nil {
+		return nil
+	}
+	switch v := raw.(type) {
+	case []string:
+		return v
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s := strings.TrimSpace(fmt.Sprintf("%v", item)); s != "" && s != "<nil>" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
 }
 
 func getRecentSchemeStack(collected map[string]any) []string {
@@ -269,10 +361,13 @@ func isBroadAmbiguousCategoryQuery(transcript string) bool {
 	low := strings.ToLower(strings.TrimSpace(transcript))
 	markers := []string{
 		"farmer scheme", "farmer schemes", "agriculture scheme", "pension scheme", "pension schemes",
-		"health scheme", "health schemes", "housing scheme", "women scheme", "education scheme",
+		"health scheme", "health schemes", "housing scheme", "women scheme", "education scheme", "education schemes",
 		"scholarship scheme", "employment scheme", "loan scheme", "government schemes for",
 		"which schemes", "what schemes", "list schemes", "show schemes",
+		"education", "scholarship", "padhai", "college", "school", "student", "vidyarthi",
+		"health", "hospital", "ilaj", "bimari", "housing", "awas", "business", "msme", "startup",
 		"किसान योजना", "किसानों की योजना", "पेंशन योजनाएं", "स्वास्थ्य योजनाएं", "महिला योजनाएं", "छात्रवृत्ति योजनाएं",
+		"पढ़ाई", "छात्रवृत्ति", "स्कॉलरशिप", "शिक्षा", "कॉलेज", "स्कूल", "विद्यार्थी",
 		"कौन सी योजना", "योजनाएं बताओ", "शेतकरी योजना", "ખેડૂત યોજના", "কৃষক প্রকল্প",
 		"விவசாயி திட்ட", "రైతు పథక", "ರೈತ ಯೋಜನೆ", "കർഷക പദ്ധതി", "ਕਿਸਾਨ ਸਕੀਮ",
 	}
@@ -316,7 +411,9 @@ func isImplicitNewTopicPivot(transcript string) bool {
 	pivots := []string{
 		"now tell me", "now explain", "what about", "tell me about", "explain ",
 		"other scheme", "different scheme", "switch to", "instead", "skip this", "forgot to ask",
+		"education", "scholarship", "padhai", "housing", "health", "business", "pension",
 		"अब बताओ", "अब इसके बारे में", "दूसरी योजना", "इसके अलावा",
+		"पढ़ाई", "छात्रवृत्ति", "स्कॉलरशिप", "शिक्षा",
 		"आता सांगा", "હવે જણાવો", "এবার বলুন", "இப்போது சொல்லுங்கள்", "ఇప్పుడు చెప్పండి",
 		"ಈಗ ಹೇಳಿ", "ഇപ്പോൾ പറയൂ", "ਹੁਣ ਦੱਸੋ",
 	}

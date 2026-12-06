@@ -29,6 +29,8 @@ type Config struct {
 	GeminiAudioModel      string
 	GeminiEmbeddingModel  string
 	GeminiEmbeddingDim    int
+	GroqAPIKey            string
+	GroqModel             string
 	OllamaBaseURL         string
 	OllamaModel           string
 	SupabaseDatabaseURL   string
@@ -85,6 +87,8 @@ func Load() *Config {
 		GeminiAudioModel:      getEnv("GEMINI_AUDIO_MODEL", "gemini-2.5-flash"),
 		GeminiEmbeddingModel:  getEnv("GEMINI_EMBEDDING_MODEL", "gemini-embedding-001"),
 		GeminiEmbeddingDim:    getEnvInt("GEMINI_EMBEDDING_DIM", 1536),
+		GroqAPIKey:            strings.TrimSpace(os.Getenv("GROQ_API_KEY")),
+		GroqModel:             getEnv("GROQ_MODEL", "openai/gpt-oss-120b"),
 		OllamaBaseURL:         strings.TrimRight(strings.TrimSpace(os.Getenv("OLLAMA_BASE_URL")), "/"),
 		OllamaModel:           getEnv("OLLAMA_MODEL", "qwen2.5:3b"),
 		SupabaseDatabaseURL:   strings.TrimSpace(dbURL),

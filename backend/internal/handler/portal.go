@@ -1,9 +1,15 @@
 package handler
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -109,6 +115,9 @@ func (h *PortalHandler) PrepareSession(w http.ResponseWriter, r *http.Request) {
 	app.PortalName = entry.OfficialPortalURL
 	app.PortalLastError = ""
 	plan.PortalState = app.PortalState
+	if scheme != nil && plan.SchemeNameEn == "" {
+		plan.SchemeNameEn = scheme.NameEn
+	}
 
 	if err := h.Store.UpdateApplication(r.Context(), claims, app); err != nil {
 		handleStoreErr(w, err)
@@ -258,6 +267,459 @@ func (h *PortalHandler) ConfirmSubmission(w http.ResponseWriter, r *http.Request
 
 	log.Printf("[PORTAL] submitted app_id=%s scheme=%s source=%s", app.ID, app.SchemeSlug, app.StatusVerificationSource)
 	writeJSON(w, http.StatusOK, map[string]any{"application": app})
+}
+
+// LaunchBrowserSession handles POST /api/v1/applications/{appId}/portal-session/launch.
+// Opens a visible ephemeral Chrome/Edge window via Playwright Companion to the real official portal
+// and auto-fills all safe non-sensitive fields while stopping at OTP/CAPTCHA/Submit human gates.
+func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Request) {
+	claims, ok := middleware.ClaimsFromContext(r.Context())
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "UNAUTHORIZED", "Missing auth context", "")
+		return
+	}
+	appID := chi.URLParam(r, "appId")
+	app, err := h.Store.GetApplication(r.Context(), claims, appID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+	citizenSummary, err := h.Store.GetCitizen(r.Context(), claims, app.CitizenID)
+	if err != nil {
+		handleStoreErr(w, err)
+		return
+	}
+
+	scheme, _ := h.Store.GetSchemeBySlug(r.Context(), app.SchemeSlug)
+	entry := h.Registry.Get(scheme, app.SchemeSlug)
+	adapter := portal.ResolveAdapter(entry)
+
+	plan, err := adapter.PreparePortalSession(r.Context(), &citizenSummary.Citizen, app, entry, portal.PreparePortalSessionRequest{
+		PortalConsent:          true,
+		AcknowledgeMediumRisks: true,
+	})
+	if err == nil && scheme != nil && plan.SchemeNameEn == "" {
+		plan.SchemeNameEn = scheme.NameEn
+	}
+	if err != nil {
+		appURL := entry.ApplicationURL
+		if appURL == "" {
+			appURL = entry.OfficialPortalURL
+		}
+		if appURL == "" {
+			appURL = "https://www.myscheme.gov.in"
+		}
+		var fields []portal.MappedPortalField
+		for k, v := range app.FormData {
+			fields = append(fields, portal.MappedPortalField{
+				InternalField:    k,
+				Value:            v,
+				PortalLabelHints: []string{k},
+				InputType:        "text",
+				PortalStep:       "Application Form",
+			})
+		}
+		schemeName := app.SchemeSlug
+		if scheme != nil && scheme.NameEn != "" {
+			schemeName = scheme.NameEn
+		}
+		plan = &portal.PortalSessionPlan{
+			ApplicationID:     app.ID,
+			SchemeSlug:        app.SchemeSlug,
+			SchemeNameEn:      schemeName,
+			IntegrationMethod: entry.IntegrationMethod,
+			OfficialPortalURL: entry.OfficialPortalURL,
+			ApplicationURL:    appURL,
+			PortalState:       portal.StatePortalOpened,
+			PopulatedFields:   fields,
+		}
+	}
+
+	planBytes, err := json.MarshalIndent(plan, "", "  ")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "PLAN_ENCODE_FAILED", "Failed to encode portal plan", err.Error())
+		return
+	}
+
+	tmpFile, err := os.CreateTemp("", "jansahayak-plan-*.json")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "TEMP_FILE_FAILED", "Failed to write temp plan", err.Error())
+		return
+	}
+	_, _ = tmpFile.Write(planBytes)
+	_ = tmpFile.Close()
+
+	runnerPath := filepath.Join("..", "playwright-companion", "src", "pmkisanRunner.mjs")
+	if _, statErr := os.Stat(runnerPath); statErr != nil {
+		runnerPath = filepath.Join("playwright-companion", "src", "pmkisanRunner.mjs")
+	}
+	absRunner, _ := filepath.Abs(runnerPath)
+	absPlan, _ := filepath.Abs(tmpFile.Name())
+	liveFramePath := filepath.Join(os.TempDir(), "jansahayak-frame-"+appID+".jpg")
+	controlPath := filepath.Join(os.TempDir(), "jansahayak-ctrl-"+appID+".jsonl")
+	_ = os.Remove(liveFramePath)
+	_ = os.Remove(controlPath)
+
+	cmd := exec.Command("node", absRunner, absPlan, liveFramePath, controlPath)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if startErr := cmd.Start(); startErr != nil {
+		writeError(w, http.StatusInternalServerError, "LAUNCH_FAILED", "Could not launch Playwright browser companion", startErr.Error())
+		return
+	}
+	go func() {
+		_ = cmd.Wait()
+		_ = os.Remove(absPlan)
+	}()
+
+	log.Printf("[PORTAL] launched live Playwright browser for app=%s url=%s", app.ID, plan.ApplicationURL)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"launched":     true,
+		"portal_url":   plan.ApplicationURL,
+		"frame_url":    "/api/v1/applications/" + appID + "/portal-session/frame",
+		"session_plan": plan,
+	})
+}
+
+// GetLiveFrame handles GET /api/v1/applications/{appId}/portal-session/frame.
+// Streams the latest JPEG screenshot of the live Playwright browser session for in-app viewing.
+func (h *PortalHandler) GetLiveFrame(w http.ResponseWriter, r *http.Request) {
+	appID := chi.URLParam(r, "appId")
+	if strings.ContainsAny(appID, "/\\") || strings.Contains(appID, "..") || appID == "" {
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	framePath := filepath.Join(os.TempDir(), "jansahayak-frame-"+appID+".jpg")
+	data, err := os.ReadFile(framePath)
+	if err != nil || len(data) == 0 {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+type portalControlReq struct {
+	Type   string  `json:"type"`
+	DeltaY float64 `json:"delta_y,omitempty"`
+	X      float64 `json:"x,omitempty"`
+	Y      float64 `json:"y,omitempty"`
+}
+
+// ControlLiveSession handles POST /api/v1/applications/{appId}/portal-session/control.
+// Forwards user scroll/click events into the active in-app Playwright browser session.
+func (h *PortalHandler) ControlLiveSession(w http.ResponseWriter, r *http.Request) {
+	appID := chi.URLParam(r, "appId")
+	if strings.ContainsAny(appID, "/\\") || strings.Contains(appID, "..") || appID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_APP_ID", "Invalid application ID", "")
+		return
+	}
+	var req portalControlReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid control payload", err.Error())
+		return
+	}
+	line, err := json.Marshal(req)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ENCODE_FAILED", "Could not encode control event", err.Error())
+		return
+	}
+	ctrlPath := filepath.Join(os.TempDir(), "jansahayak-ctrl-"+appID+".jsonl")
+	f, err := os.OpenFile(ctrlPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "CONTROL_FAILED", "Could not write control event", err.Error())
+		return
+	}
+	_, _ = f.Write(append(line, '\n'))
+	_ = f.Close()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+type nextActionElement struct {
+	Index int    `json:"index"`
+	Tag   string `json:"tag"`
+	Text  string `json:"text"`
+	Href  string `json:"href"`
+}
+
+type nextActionReq struct {
+	SchemeName      string              `json:"scheme_name"`
+	CurrentURL      string              `json:"current_url"`
+	PageTitle       string              `json:"page_title"`
+	FormInputsCount int                 `json:"form_inputs_count"`
+	InputHints      []string            `json:"input_hints,omitempty"`
+	Elements        []nextActionElement `json:"elements"`
+}
+
+// NextPortalAction handles POST /api/v1/portal/next-action.
+// Uses Groq LLM (or heuristic fallback) to understand a live government portal page
+// and decide which Apply / Registration button to click next or whether to fill the form.
+func (h *PortalHandler) NextPortalAction(w http.ResponseWriter, r *http.Request) {
+	var req nextActionReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload", err.Error())
+		return
+	}
+	hasRealForm := false
+	if req.FormInputsCount >= 4 {
+		for _, hint := range req.InputHints {
+			low := strings.ToLower(hint)
+			if strings.Contains(low, "name") || strings.Contains(low, "aadhaar") || strings.Contains(low, "mobile") ||
+				strings.Contains(low, "bank") || strings.Contains(low, "ifsc") || strings.Contains(low, "district") ||
+				strings.Contains(low, "state") || strings.Contains(low, "dob") {
+				hasRealForm = true
+				break
+			}
+		}
+	}
+	if hasRealForm {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"action":        "fill_form",
+			"element_index": -1,
+			"reason":        "Application form inputs detected on page",
+		})
+		return
+	}
+
+	if groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY")); groqKey != "" && len(req.Elements) > 0 {
+		model := strings.TrimSpace(os.Getenv("GROQ_MODEL"))
+		if model == "" {
+			model = "openai/gpt-oss-120b"
+		}
+		elems := req.Elements
+		if len(elems) > 40 {
+			elems = elems[:40]
+		}
+		ctxBytes, _ := json.Marshal(map[string]any{
+			"scheme_name": req.SchemeName,
+			"current_url": req.CurrentURL,
+			"page_title":  req.PageTitle,
+			"elements":    elems,
+		})
+		bodyBytes, _ := json.Marshal(map[string]any{
+			"model":       model,
+			"temperature": 0.1,
+			"response_format": map[string]string{
+				"type": "json_object",
+			},
+			"messages": []map[string]string{
+				{
+					"role": "system",
+					"content": `You are a web navigation planner for Indian government welfare portals.
+Given visible links/buttons on the current page, pick the ONE best element index to reach the scheme's online application / registration / beneficiary login form.
+Prefer buttons/links like "Apply Now", "Apply Online", "Enroll", "Register", "New Farmer Registration", "New Registration", "Farmer Corner", "Citizen Login", "Online Application", "Proceed to Apply".
+Avoid "Home", "Contact Us", "FAQ", "Privacy Policy", "Twitter", "Facebook".
+If no relevant button is visible, return action="scroll_down" or action="done".
+Return ONLY JSON: {"action":"click|scroll_down|done","element_index":number,"reason":"short explanation"}`,
+				},
+				{"role": "user", "content": string(ctxBytes)},
+			},
+		})
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(bodyBytes))
+		if err == nil {
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Authorization", "Bearer "+groqKey)
+			client := &http.Client{Timeout: 8 * time.Second}
+			if resp, err := client.Do(httpReq); err == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
+				if resp.StatusCode < 300 {
+					var gResp struct {
+						Choices []struct {
+							Message struct {
+								Content string `json:"content"`
+							} `json:"message"`
+						} `json:"choices"`
+					}
+					if json.Unmarshal(raw, &gResp) == nil && len(gResp.Choices) > 0 {
+						var decision map[string]any
+						if json.Unmarshal([]byte(gResp.Choices[0].Message.Content), &decision) == nil {
+							writeJSON(w, http.StatusOK, decision)
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+
+	bestIdx := -1
+	bestScore := 0
+	for _, el := range req.Elements {
+		low := strings.ToLower(el.Text + " " + el.Href)
+		score := 0
+		for _, kw := range []string{"apply now", "apply online", "enroll", "enrol", "new farmer registration", "new registration", "register", "farmer corner", "online application", "proceed to apply", "beneficiary", "apply", "registration", "आवेदन", "पंजीकरण", "नामांकन"} {
+			if strings.Contains(low, kw) {
+				score += 10
+			}
+		}
+		if strings.Contains(low, "faq") || strings.Contains(low, "contact") || strings.Contains(low, "twitter") {
+			score -= 10
+		}
+		if score > bestScore {
+			bestScore = score
+			bestIdx = el.Index
+		}
+	}
+	if bestIdx >= 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"action":        "click",
+			"element_index": bestIdx,
+			"reason":        "Matched application/registration control",
+		})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"action":        "scroll_down",
+		"element_index": -1,
+		"reason":        "Scrolling down to inspect more portal controls",
+	})
+}
+
+type brainInputControl struct {
+	Index        int      `json:"index"`
+	Tag          string   `json:"tag"`
+	Type         string   `json:"type"`
+	Label        string   `json:"label"`
+	CurrentValue string   `json:"current_value"`
+	Options      []string `json:"options,omitempty"`
+}
+
+type brainStepReq struct {
+	SchemeName string              `json:"scheme_name"`
+	CurrentURL string              `json:"current_url"`
+	PageTitle  string              `json:"page_title"`
+	StepNumber int                 `json:"step_number"`
+	FormData   map[string]any      `json:"form_data"`
+	Clickables []nextActionElement `json:"clickables"`
+	Inputs     []brainInputControl `json:"inputs"`
+}
+
+// AgentBrainStep handles POST /api/v1/portal/agent-step.
+// Observe -> Think (Groq LLM) -> Act: inspects visible DOM controls & citizen form_data,
+// and returns intelligent field-fill mappings, button clicks, scrolls, or human-gate pauses.
+func (h *PortalHandler) AgentBrainStep(w http.ResponseWriter, r *http.Request) {
+	var req brainStepReq
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload", err.Error())
+		return
+	}
+
+	if groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY")); groqKey != "" {
+		model := "openai/gpt-oss-20b"
+		clickables := req.Clickables
+		if len(clickables) > 30 {
+			clickables = clickables[:30]
+		}
+		inputs := req.Inputs
+		if len(inputs) > 25 {
+			inputs = inputs[:25]
+		}
+		ctxBytes, _ := json.Marshal(map[string]any{
+			"scheme_name": req.SchemeName,
+			"current_url": req.CurrentURL,
+			"page_title":  req.PageTitle,
+			"step":        req.StepNumber,
+			"citizen_data": req.FormData,
+			"inputs":      inputs,
+			"clickables":  clickables,
+		})
+		bodyBytes, _ := json.Marshal(map[string]any{
+			"model":       model,
+			"temperature": 0.1,
+			"response_format": map[string]string{
+				"type": "json_object",
+			},
+			"messages": []map[string]string{
+				{
+					"role": "system",
+					"content": `You are JanSahayak's autonomous web browser brain for Indian government portals.
+Analyze the current page's visible inputs and clickable buttons/links along with citizen_data.
+Rules:
+1. NEVER fill or bypass Aadhaar, OTP, CAPTCHA, password, or final Submit buttons — if only OTP/CAPTCHA/Submit remains, return {"action":"pause_for_human","reason":"..."}.
+2. If unfilled safe form inputs match citizen_data (name, father/spouse, dob, gender, mobile, state, district, bank_name, bank_ifsc, bank_account_no, annual_income, caste_category, address, land_area), return:
+   {"action":"fill_fields","fields":[{"index":number,"value":"string"}],"reason":"..."}
+   For <select> inputs, pick the closest matching string from that input's options list.
+3. Otherwise, if a button/link leads toward Apply / Enroll / Register / Farmer Corner / Next / Proceed, return:
+   {"action":"click","element_index":number,"reason":"..."}
+4. If nothing relevant is visible yet, return {"action":"scroll_down","reason":"..."}.
+Return ONLY valid JSON.`,
+				},
+				{"role": "user", "content": string(ctxBytes)},
+			},
+		})
+		httpReq, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "https://api.groq.com/openai/v1/chat/completions", bytes.NewReader(bodyBytes))
+		if err == nil {
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set("Authorization", "Bearer "+groqKey)
+			client := &http.Client{Timeout: 10 * time.Second}
+			if resp, err := client.Do(httpReq); err == nil {
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
+				if resp.StatusCode < 300 {
+					var gResp struct {
+						Choices []struct {
+							Message struct {
+								Content string `json:"content"`
+							} `json:"message"`
+						} `json:"choices"`
+					}
+					if json.Unmarshal(raw, &gResp) == nil && len(gResp.Choices) > 0 {
+						var decision map[string]any
+						if json.Unmarshal([]byte(gResp.Choices[0].Message.Content), &decision) == nil {
+							writeJSON(w, http.StatusOK, decision)
+							return
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Deterministic fallback if Groq is unavailable/rate-limited
+	var fills []map[string]any
+	for _, inp := range req.Inputs {
+		if strings.TrimSpace(inp.CurrentValue) != "" {
+			continue
+		}
+		low := strings.ToLower(inp.Label)
+		if strings.Contains(low, "aadhaar") || strings.Contains(low, "otp") || strings.Contains(low, "captcha") {
+			continue
+		}
+		for k, v := range req.FormData {
+			if strings.Contains(low, strings.ReplaceAll(k, "_", " ")) || (k == "applicant_name" && strings.Contains(low, "name")) {
+				fills = append(fills, map[string]any{"index": inp.Index, "value": v})
+				break
+			}
+		}
+	}
+	if len(fills) > 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"action": "fill_fields",
+			"fields": fills,
+			"reason": "Auto-filling matched form inputs",
+		})
+		return
+	}
+	for _, cl := range req.Clickables {
+		low := strings.ToLower(cl.Text + " " + cl.Href)
+		if strings.Contains(low, "apply") || strings.Contains(low, "enroll") || strings.Contains(low, "enrol") ||
+			strings.Contains(low, "register") || strings.Contains(low, "farmer corner") || strings.Contains(low, "guest farmer") ||
+			strings.Contains(low, "crop insurance") || strings.Contains(low, "beneficiary") || strings.Contains(low, "online") {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"action":        "click",
+				"element_index": cl.Index,
+				"reason":        "Clicking " + cl.Text,
+			})
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"action": "scroll_down",
+		"reason": "Scrolling down to inspect page",
+	})
 }
 
 func sanitizeSubmissionEvidence(req portal.ConfirmSubmissionRequest, recordedAt time.Time) map[string]any {

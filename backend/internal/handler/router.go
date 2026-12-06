@@ -121,9 +121,14 @@ func NewRouter(deps Dependencies) http.Handler {
 		api.Get("/schemes", schemeH.List)
 		api.Get("/schemes/{slug}", schemeH.GetBySlug)
 		api.Get("/languages", schemeH.ListLanguages)
+		api.Get("/voice/tts", voiceH.TTS)
 		api.Get("/document-types", docH.Catalog)
 		api.Get("/portal-registry", portalH.ListRegistry)
 		api.Get("/portal-registry/{slug}", portalH.GetRegistryEntry)
+		api.Get("/applications/{appId}/portal-session/frame", portalH.GetLiveFrame)
+		api.Post("/applications/{appId}/portal-session/control", portalH.ControlLiveSession)
+		api.Post("/portal/next-action", portalH.NextPortalAction)
+		api.Post("/portal/agent-step", portalH.AgentBrainStep)
 
 		// Authenticated endpoints (OTP/Supabase Bearer JWT; or X-Demo-Role in local DEMO_MODE)
 		api.Group(func(protected chi.Router) {
@@ -160,6 +165,7 @@ func NewRouter(deps Dependencies) http.Handler {
 			protected.Post("/applications/{appId}/submit", appH.Submit)
 			protected.Get("/applications/{appId}/pdf", appH.DownloadPDF)
 			protected.Post("/applications/{appId}/portal-session/prepare", portalH.PrepareSession)
+			protected.Post("/applications/{appId}/portal-session/launch", portalH.LaunchBrowserSession)
 			protected.Post("/applications/{appId}/portal-session/state", portalH.UpdateSessionState)
 			protected.Post("/applications/{appId}/portal-session/confirm", portalH.ConfirmSubmission)
 
