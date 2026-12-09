@@ -918,7 +918,7 @@ function writeInitialOrSyncStatus(statusPath, url, message = "") {
           ...existing,
           portal_url: url || existing.portal_url || "",
         };
-        if (message && !existing.human_action_message) {
+        if (message) {
           payload.human_action_message = message;
         }
       }
@@ -1328,7 +1328,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     process.exit(1);
   }
   let currentPlan = JSON.parse(fs.readFileSync(planPath, "utf8"));
-  const headlessMode = process.env.JANSAHAYAK_HEADLESS !== "0";
+  const headlessMode = process.env.JANSAHAYAK_HEADLESS === "1";
+  console.log(`[JanSahayak Runner] stage=INIT node=${process.version} headless=${headlessMode} scheme=${currentPlan.scheme_slug} url=${currentPlan.application_url}`);
   const browser = await launchEphemeralBrowser({ headless: headlessMode, slowMo: headlessMode ? 0 : 40 });
   const context = await browser.newContext({
     acceptDownloads: false,
@@ -1372,6 +1373,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   let ctrlOffset = 0;
   let handlingCtrl = false;
   let refillRequested = false;
+  let watcherPaused = false;
   if (controlPath) {
     controlTimer = setInterval(async () => {
       if (handlingCtrl || !fs.existsSync(controlPath)) return;
@@ -1387,6 +1389,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
               const ev = JSON.parse(line);
               if (ev.type === "refill") {
                 refillRequested = true;
+              } else if (ev.type === "pause") {
+                watcherPaused = true;
+                writeInitialOrSyncStatus(statusPath, activePage?.url?.() || "", "Automation paused by user.");
+              } else if (ev.type === "resume") {
+                watcherPaused = false;
+                refillRequested = true;
+                writeInitialOrSyncStatus(statusPath, activePage?.url?.() || "", "Automation resumed by user.");
               } else if (ev.type === "close") {
                 browserClosed = true;
                 if (frameTimer) clearInterval(frameTimer);
@@ -1494,6 +1503,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     while (!browserClosed && browser.isConnected()) {
       await activePage.waitForTimeout(1000).catch(() => {});
       if (browserClosed || !browser.isConnected() || activePage.isClosed()) break;
+      if (watcherPaused) continue;
       const hadRefill = refillRequested;
       refillRequested = false;
       const stepRes = await runContinuousStageWatchStep({
@@ -1511,5 +1521,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
 
   if (frameTimer) clearInterval(frameTimer);
   if (controlTimer) clearInterval(controlTimer);
+  writeInitialOrSyncStatus(statusPath, activePage?.url?.() || "", "Browser session closed.");
   await browser.close().catch(() => {});
 }

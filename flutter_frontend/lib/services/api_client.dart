@@ -6,7 +6,7 @@ import '../models/api_models.dart';
 class ApiClient {
   static const String baseUrl = String.fromEnvironment(
     'API_BASE_URL',
-    defaultValue: 'http://localhost:8081',
+    defaultValue: 'http://127.0.0.1:8080',
   );
 
   String demoRole;
@@ -28,39 +28,66 @@ class ApiClient {
   }
 
   Future<dynamic> _get(String path) async {
-    final res = await http
-        .get(Uri.parse('$baseUrl$path'), headers: _headers(jsonContent: false))
-        .timeout(const Duration(seconds: 25));
-    return _handleResponse(res);
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl$path'), headers: _headers(jsonContent: false))
+          .timeout(const Duration(seconds: 25));
+      return _handleResponse(res);
+    } catch (e) {
+      throw _wrapNetworkError(e);
+    }
   }
 
   Future<dynamic> _post(String path, Map<String, dynamic> body) async {
-    final res = await http
-        .post(
-          Uri.parse('$baseUrl$path'),
-          headers: _headers(),
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 35));
-    return _handleResponse(res);
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl$path'),
+            headers: _headers(),
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 35));
+      return _handleResponse(res);
+    } catch (e) {
+      throw _wrapNetworkError(e);
+    }
   }
 
   Future<dynamic> _patch(String path, Map<String, dynamic> body) async {
-    final res = await http
-        .patch(
-          Uri.parse('$baseUrl$path'),
-          headers: _headers(),
-          body: jsonEncode(body),
-        )
-        .timeout(const Duration(seconds: 25));
-    return _handleResponse(res);
+    try {
+      final res = await http
+          .patch(
+            Uri.parse('$baseUrl$path'),
+            headers: _headers(),
+            body: jsonEncode(body),
+          )
+          .timeout(const Duration(seconds: 25));
+      return _handleResponse(res);
+    } catch (e) {
+      throw _wrapNetworkError(e);
+    }
   }
 
   Future<dynamic> _delete(String path) async {
-    final res = await http
-        .delete(Uri.parse('$baseUrl$path'), headers: _headers(jsonContent: false))
-        .timeout(const Duration(seconds: 25));
-    return _handleResponse(res);
+    try {
+      final res = await http
+          .delete(Uri.parse('$baseUrl$path'), headers: _headers(jsonContent: false))
+          .timeout(const Duration(seconds: 25));
+      return _handleResponse(res);
+    } catch (e) {
+      throw _wrapNetworkError(e);
+    }
+  }
+
+  Exception _wrapNetworkError(Object e) {
+    final msg = e.toString();
+    if (msg.contains('TimeoutException')) {
+      return Exception('Request to JanSahayak API ($baseUrl) timed out. Check if the Go backend is running and responsive.');
+    }
+    if (msg.contains('ClientException') || msg.contains('SocketException') || msg.contains('Failed to fetch') || msg.contains('Connection refused')) {
+      return Exception('Cannot reach JanSahayak API at $baseUrl. Start the Go backend on port 8080.');
+    }
+    return e is Exception ? e : Exception(msg);
   }
 
   dynamic _handleResponse(http.Response res) {
@@ -249,8 +276,15 @@ class ApiClient {
     return LiveAgentTelemetry.fromJson(data);
   }
 
-  Future<Map<String, dynamic>> launchPortalBrowser(String appId) async {
-    final data = await _post('/api/v1/applications/$appId/portal-session/launch', {}) as Map<String, dynamic>;
+  Future<Map<String, dynamic>> launchPortalBrowser(
+    String appId, {
+    bool portalConsent = true,
+    bool acknowledgeMediumRisks = true,
+  }) async {
+    final data = await _post('/api/v1/applications/$appId/portal-session/launch', {
+      'portal_consent': portalConsent,
+      'acknowledge_medium_risks': acknowledgeMediumRisks,
+    }) as Map<String, dynamic>;
     return data;
   }
 

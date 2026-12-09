@@ -290,14 +290,27 @@ func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	var req portal.PreparePortalSessionRequest
+	if r.ContentLength > 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload", err.Error())
+			return
+		}
+	}
+	if !req.PortalConsent {
+		writeError(w, http.StatusUnprocessableEntity, "PORTAL_CONSENT_REQUIRED", portal.ErrPortalConsentReq.Error(), "")
+		return
+	}
+	if app.RiskLevel == "MEDIUM" && !req.AcknowledgeMediumRisks {
+		writeError(w, http.StatusUnprocessableEntity, "MEDIUM_RISK_CONFIRMATION_REQUIRED", "Acknowledge medium-severity warnings by setting acknowledge_medium_risks=true", "")
+		return
+	}
+
 	scheme, _ := h.Store.GetSchemeBySlug(r.Context(), app.SchemeSlug)
 	entry := h.Registry.Get(scheme, app.SchemeSlug)
 	adapter := portal.ResolveAdapter(entry)
 
-	plan, err := adapter.PreparePortalSession(r.Context(), &citizenSummary.Citizen, app, entry, portal.PreparePortalSessionRequest{
-		PortalConsent:          true,
-		AcknowledgeMediumRisks: true,
-	})
+	plan, err := adapter.PreparePortalSession(r.Context(), &citizenSummary.Citizen, app, entry, req)
 	if err == nil {
 		populateSchemePlanMetadata(plan, scheme, &citizenSummary.Citizen, app)
 	} else {
@@ -370,10 +383,16 @@ func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Requ
 	if port == "" {
 		port = "8080"
 	}
-	cmd.Env = append(os.Environ(), "JANSAHAYAK_API_BASE=http://127.0.0.1:"+port)
+	env := append(os.Environ(), "JANSAHAYAK_API_BASE=http://127.0.0.1:"+port)
+	if strings.TrimSpace(os.Getenv("JANSAHAYAK_HEADLESS")) == "" {
+		env = append(env, "JANSAHAYAK_HEADLESS=0")
+	}
+	cmd.Env = env
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
+	log.Printf("[PORTAL] stage=LAUNCH_SPAWN app_id=%s scheme=%s runner=%s url=%s headless=%s", app.ID, app.SchemeSlug, absRunner, plan.ApplicationURL, os.Getenv("JANSAHAYAK_HEADLESS"))
 	if startErr := cmd.Start(); startErr != nil {
+		log.Printf("[PORTAL] stage=LAUNCH_SPAWN_FAILED app_id=%s err=%v", app.ID, startErr)
 		writeError(w, http.StatusInternalServerError, "LAUNCH_FAILED", "Could not launch Playwright browser companion", startErr.Error())
 		return
 	}

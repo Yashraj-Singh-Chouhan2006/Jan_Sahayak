@@ -373,9 +373,10 @@ async function fillAndVerifyControl(page, control, desiredRaw, allowOverwrite = 
       await optionLoc.click({ timeout: 4000 });
       await page.waitForTimeout(450);
       const selectedNow = (await loc.innerText().catch(() => "")).replace(/▾/g, "").replace(/\s+/g, " ").trim();
-      return norm(selectedNow).includes(norm(matchedOpt)) || opts.length > 0
-        ? { status: "filled", actual_value: selectedNow || matchedOpt, triggered_conditional: true }
-        : { status: "validation_failed", reason: "Custom dropdown selection did not stick" };
+      const verified = Boolean(selectedNow) && (norm(selectedNow).includes(norm(matchedOpt)) || Boolean(findBestOption([selectedNow], matchedOpt)));
+      return verified
+        ? { status: "filled", actual_value: selectedNow, triggered_conditional: true }
+        : { status: "validation_failed", reason: `Custom dropdown verification failed: expected "${matchedOpt}" but DOM shows "${selectedNow}"`, actual_value: selectedNow };
     }
 
     // 4. Native <select>
