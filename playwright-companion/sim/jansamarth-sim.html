@@ -1,0 +1,304 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LOCAL SYNTHETIC JANSAMARTH REPLICA — Adaptive Multi-Scheme Test Harness</title>
+  <style>
+    * { box-sizing: border-box; font-family: "Segoe UI", Arial, sans-serif; }
+    body { margin: 0; background: #f4f7fb; color: #0f172a; }
+    .sim-banner { background: #7c2d12; color: #fff; padding: 10px 18px; font-weight: 700; display: flex; justify-content: space-between; align-items: center; }
+    .container { max-width: 960px; margin: 20px auto; padding: 0 16px; }
+    .card { background: #fff; border: 1px solid #cbd5e1; border-radius: 12px; padding: 20px; margin-bottom: 16px; box-shadow: 0 2px 6px rgba(15,23,42,0.05); }
+    .step-hidden { display: none !important; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+    .q-group { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; background: #f8fafc; }
+    label, .q-title { display: block; font-size: 13px; font-weight: 700; color: #1e293b; margin-bottom: 6px; }
+    input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[type="date"], select, textarea {
+      width: 100%; padding: 9px 10px; border: 1px solid #94a3b8; border-radius: 8px; font-size: 14px; background: #fff;
+    }
+    .combobox { position: relative; border: 1px solid #94a3b8; border-radius: 8px; padding: 9px 10px; background: #fff; cursor: pointer; display: flex; justify-content: space-between; }
+    [role="listbox"] { border: 1px solid #64748b; border-radius: 8px; background: #fff; margin-top: 4px; max-height: 180px; overflow-y: auto; box-shadow: 0 8px 20px rgba(0,0,0,0.12); }
+    [role="option"] { padding: 8px 10px; cursor: pointer; font-size: 13.5px; }
+    [role="option"]:hover { background: #e0f2fe; }
+    .radio-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 4px; }
+    .radio-pill { display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 8px; background: #fff; cursor: pointer; font-size: 13px; }
+    .radio-pill[aria-checked="true"] { background: #ecfdf5; border-color: #059669; font-weight: 700; }
+    .invalid-feedback { color: #b91c1c; font-size: 12px; margin-top: 4px; display: none; }
+    .invalid-feedback.show { display: block; }
+    .barrier-box { background: #fef2f2; border: 1.5px solid #dc2626; border-radius: 10px; padding: 14px; }
+    .btn { padding: 10px 18px; border-radius: 8px; border: none; font-weight: 700; cursor: pointer; font-size: 14px; }
+    .btn-primary { background: #0f4c81; color: #fff; }
+    .btn-success { background: #15803d; color: #fff; }
+  </style>
+</head>
+<body>
+  <div class="sim-banner">
+    <span>▲ LOCAL SYNTHETIC JANSAMARTH REPLICA — NOT JANSAMARTH.IN (Test Harness Only)</span>
+    <span id="stepBadge">Step 1 of 2: Eligibility & Profile</span>
+  </div>
+
+  <div class="container" id="janSamarthSimRoot">
+    <!-- Step 1 -->
+    <div id="step1Card" class="card">
+      <h2>Step 1 — Scheme Journey & Applicant Information</h2>
+
+      <div class="q-group" role="group" style="margin-bottom: 14px;">
+        <div class="q-title">Select a suitable option which help us to guide better scheme for you. *</div>
+        <div id="rgSchemeBranch" role="radiogroup" aria-label="Scheme branch" class="radio-row">
+          <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="Pradhan Mantri MUDRA Yojna">Pradhan Mantri MUDRA Yojna</div>
+          <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="Loan for Street Vendors">Loan for Street Vendors</div>
+          <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="Other Business Loan">Other Business Loan</div>
+          <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="KCC Crop Loan">KCC Crop Loan</div>
+        </div>
+      </div>
+
+      <div class="grid">
+        <div class="q-group">
+          <label for="sim_applicant_name">Applicant Full Name *</label>
+          <input id="sim_applicant_name" name="applicant_name" type="text" required placeholder="Enter full name" />
+        </div>
+        <div class="q-group">
+          <label for="sim_mobile">Mobile Number *</label>
+          <input id="sim_mobile" name="mobile_number" type="tel" required pattern="^[6-9][0-9]{9}$" placeholder="10-digit mobile" />
+          <div id="err_mobile" class="invalid-feedback">Enter valid 10-digit Indian mobile number</div>
+        </div>
+        <div class="q-group">
+          <label for="sim_email">Email Address *</label>
+          <input id="sim_email" name="email" type="email" required placeholder="name@example.com" />
+          <div id="err_email" class="invalid-feedback">Enter a valid email address</div>
+        </div>
+        <div class="q-group">
+          <label for="sim_dob">Date of Birth *</label>
+          <input id="sim_dob" name="dob" type="date" required />
+        </div>
+        <div class="q-group">
+          <label for="sim_category">Social Category *</label>
+          <select id="sim_category" name="social_category" required>
+            <option value="">-- Select Category --</option>
+            <option value="General">General</option>
+            <option value="OBC">OBC</option>
+            <option value="SC/ST">SC/ST</option>
+            <option value="Minority">Minority</option>
+          </select>
+        </div>
+
+        <!-- Custom ARIA Combobox: Constitution -->
+        <div class="q-group" role="group">
+          <span class="q-title">Select Type of Applicant/Beneficiary *</span>
+          <div id="cbConstitution" role="combobox" aria-label="Select Type of Applicant/Beneficiary" aria-expanded="false" aria-required="true" class="combobox" tabindex="0">
+            <span class="cb-val">-- Select Constitution --</span><span>▾</span>
+          </div>
+          <div id="lbConstitution" role="listbox" class="step-hidden">
+            <div role="option" data-val="Individual">Individual</div>
+            <div role="option" data-val="Non-Individual">Non-Individual</div>
+            <div role="option" data-val="Proprietorship">Proprietorship</div>
+          </div>
+        </div>
+
+        <!-- Cascading Custom ARIA Combobox: State -> District -->
+        <div class="q-group" role="group">
+          <span class="q-title">State *</span>
+          <div id="cbState" role="combobox" aria-label="State" aria-expanded="false" aria-required="true" class="combobox" tabindex="0">
+            <span class="cb-val">-- Select State --</span><span>▾</span>
+          </div>
+          <div id="lbState" role="listbox" class="step-hidden">
+            <div role="option" data-val="Madhya Pradesh">Madhya Pradesh</div>
+            <div role="option" data-val="Uttar Pradesh">Uttar Pradesh</div>
+            <div role="option" data-val="Maharashtra">Maharashtra</div>
+            <div role="option" data-val="Gujarat">Gujarat</div>
+          </div>
+        </div>
+
+        <div class="q-group" role="group">
+          <span class="q-title">District *</span>
+          <div id="cbDistrict" role="combobox" aria-label="District" aria-expanded="false" aria-required="true" class="combobox" tabindex="0">
+            <span class="cb-val">-- Select District --</span><span>▾</span>
+          </div>
+          <div id="lbDistrict" role="listbox" class="step-hidden"></div>
+        </div>
+
+        <div class="q-group" style="grid-column: 1 / -1;">
+          <label for="sim_address">Residential Address *</label>
+          <textarea id="sim_address" name="residential_address" rows="2" required placeholder="House, street, village/ward"></textarea>
+        </div>
+      </div>
+
+      <div style="margin-top: 16px; display: flex; justify-content: flex-end;">
+        <button id="btnNextStep" type="button" class="btn btn-primary">Next</button>
+      </div>
+    </div>
+
+    <!-- Step 2 -->
+    <div id="step2Card" class="card step-hidden">
+      <h2>Step 2 — Business & Financial Outlay Details</h2>
+      <div class="grid">
+        <div class="q-group" role="group">
+          <div class="q-title">Select type of business activity you are doing / proposed to do. *</div>
+          <div id="rgBizActivity" role="radiogroup" class="radio-row">
+            <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="New">New</div>
+            <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="Existing">Existing</div>
+          </div>
+        </div>
+
+        <div class="q-group" role="group">
+          <div class="q-title">Select nature of your business. *</div>
+          <div id="rgBizNature" role="radiogroup" class="radio-row">
+            <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="Manufacturing">Manufacturing</div>
+            <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="Business/Service">Business/Service</div>
+            <div class="radio-pill" role="radio" tabindex="0" aria-checked="false" data-value="Trading">Trading</div>
+          </div>
+        </div>
+
+        <!-- Conditional section revealed ONLY when business activity == Existing or constitution == Non-Individual -->
+        <div id="conditionalExistingBizBox" class="q-group step-hidden">
+          <label for="sim_business_name">Enterprise / Business Name *</label>
+          <input id="sim_business_name" name="business_name" type="text" required placeholder="Registered shop/unit name" />
+        </div>
+
+        <div class="q-group" role="group">
+          <label for="sim_proj_cost">Enter estimated project cost. *</label>
+          <input id="sim_proj_cost" name="estimated_project_cost_inr" type="number" min="1000" max="10000000" required placeholder="INR" />
+          <div id="err_cost" class="invalid-feedback">Estimated project cost must be at least ₹1,000</div>
+        </div>
+
+        <div class="q-group" role="group">
+          <label for="sim_own_source">Enter the amount you plan to invest from your own source. *</label>
+          <input id="sim_own_source" name="own_contribution_inr" type="number" min="0" required placeholder="INR" />
+        </div>
+
+        <div class="q-group">
+          <label for="sim_ifsc">Bank IFSC Code *</label>
+          <input id="sim_ifsc" name="bank_ifsc" type="text" required pattern="^[A-Za-z]{4}0[A-Za-z0-9]{6}$" placeholder="e.g. SBIN0004321" />
+          <div id="err_ifsc" class="invalid-feedback">Invalid IFSC format (expected 11 chars e.g. SBIN0004321)</div>
+        </div>
+
+        <div class="q-group">
+          <label for="sim_annual_income">Annual Family Income (INR) *</label>
+          <input id="sim_annual_income" name="annual_income_inr" type="number" min="0" required placeholder="Annual Income INR" />
+        </div>
+
+        <div class="q-group">
+          <label for="sim_missing_udyam">Udyam Registration Number (Optional / Tests Missing Detection) *</label>
+          <input id="sim_missing_udyam" name="udyam_number" type="text" required placeholder="UDYAM-XX-00-0000000" />
+        </div>
+
+        <div class="q-group" style="grid-column: 1 / -1; display:flex; flex-direction:column; gap:8px;">
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+            <input id="chkEdpTraining" name="edp_training_completed" type="checkbox" style="width:auto;" />
+            Have you undergone EDP training?
+          </label>
+          <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+            <input id="chkSubvention" type="checkbox" style="width:auto;" />
+            Include interest subvention eligibility check
+          </label>
+        </div>
+      </div>
+
+      <!-- Strict Human Barriers -->
+      <div class="barrier-box" style="margin-top: 16px;">
+        <strong>Mandatory Citizen Verification Gates (Never Automated)</strong>
+        <div class="grid" style="margin-top: 10px;">
+          <div>
+            <label for="sim_captcha">Enter Captcha *</label>
+            <input id="sim_captcha" name="captcha" type="text" placeholder="Enter security code" />
+          </div>
+          <div style="display:flex; align-items:flex-end;">
+            <label style="display:flex; align-items:center; gap:8px;">
+              <input id="chkBorrowerDeclaration" type="checkbox" style="width:auto;" />
+              I hereby declare all borrower details are true (Self-Declaration Consent)
+            </label>
+          </div>
+        </div>
+        <div style="margin-top: 12px;">
+          <button id="btnSimSubmit" type="submit" class="btn btn-success" disabled>Submit Loan Application</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DISTRICTS_BY_STATE = {
+      "Madhya Pradesh": ["Bhopal", "Indore", "Sehore", "Jabalpur"],
+      "Uttar Pradesh": ["Lucknow", "Varanasi", "Kanpur"],
+      "Maharashtra": ["Pune", "Nagpur", "Nashik"],
+      "Gujarat": ["Ahmedabad", "Surat", "Vadodara"],
+    };
+
+    function setupCustomCombobox(cbId, lbId, onSelect) {
+      const cb = document.getElementById(cbId);
+      const lb = document.getElementById(lbId);
+      cb.addEventListener("click", () => {
+        const hidden = lb.classList.contains("step-hidden");
+        document.querySelectorAll('[role="listbox"]').forEach((x) => x.classList.add("step-hidden"));
+        lb.classList.toggle("step-hidden", !hidden);
+        cb.setAttribute("aria-expanded", String(hidden));
+      });
+      lb.addEventListener("click", (e) => {
+        const opt = e.target.closest('[role="option"]');
+        if (!opt) return;
+        const val = opt.dataset.val || opt.innerText.trim();
+        cb.querySelector(".cb-val").innerText = val;
+        lb.classList.add("step-hidden");
+        cb.setAttribute("aria-expanded", "false");
+        if (onSelect) onSelect(val);
+      });
+    }
+
+    function updateConditionalVisibility() {
+      const constVal = document.querySelector("#cbConstitution .cb-val").innerText;
+      const actSelected = document.querySelector('#rgBizActivity [aria-checked="true"]')?.dataset.value || "";
+      const box = document.getElementById("conditionalExistingBizBox");
+      box.classList.toggle("step-hidden", !(constVal === "Non-Individual" || actSelected === "Existing"));
+    }
+
+    setupCustomCombobox("cbConstitution", "lbConstitution", updateConditionalVisibility);
+    setupCustomCombobox("cbState", "lbState", (stateName) => {
+      const lbDist = document.getElementById("lbDistrict");
+      const cbDist = document.getElementById("cbDistrict");
+      cbDist.querySelector(".cb-val").innerText = "-- Select District --";
+      lbDist.innerHTML = (DISTRICTS_BY_STATE[stateName] || [])
+        .map((d) => `<div role="option" data-val="${d}">${d}</div>`)
+        .join("");
+    });
+    setupCustomCombobox("cbDistrict", "lbDistrict");
+
+    document.querySelectorAll('[role="radiogroup"]').forEach((rg) => {
+      rg.addEventListener("click", (e) => {
+        const pill = e.target.closest('[role="radio"]');
+        if (!pill) return;
+        rg.querySelectorAll('[role="radio"]').forEach((p) => p.setAttribute("aria-checked", "false"));
+        pill.setAttribute("aria-checked", "true");
+        updateConditionalVisibility();
+      });
+    });
+
+    function wireValidation(inputId, errId, testFn) {
+      const inp = document.getElementById(inputId);
+      const err = document.getElementById(errId);
+      inp.addEventListener("input", () => {
+        const bad = inp.value.trim() !== "" && !testFn(inp.value.trim());
+        inp.setAttribute("aria-invalid", String(bad));
+        err.classList.toggle("show", bad);
+      });
+    }
+    wireValidation("sim_mobile", "err_mobile", (v) => /^[6-9][0-9]{9}$/.test(v));
+    wireValidation("sim_email", "err_email", (v) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v));
+    wireValidation("sim_proj_cost", "err_cost", (v) => Number(v) >= 1000);
+    wireValidation("sim_ifsc", "err_ifsc", (v) => /^[A-Za-z]{4}0[A-Za-z0-9]{6}$/.test(v));
+
+    document.getElementById("btnNextStep").addEventListener("click", () => {
+      document.getElementById("step1Card").classList.add("step-hidden");
+      document.getElementById("step2Card").classList.remove("step-hidden");
+      document.getElementById("stepBadge").innerText = "Step 2 of 2: Business & Financial Outlay";
+    });
+
+    const toggleSubmit = () => {
+      const ok = document.getElementById("chkBorrowerDeclaration").checked && document.getElementById("sim_captcha").value.trim().length > 0;
+      document.getElementById("btnSimSubmit").disabled = !ok;
+    };
+    document.getElementById("chkBorrowerDeclaration").addEventListener("change", toggleSubmit);
+    document.getElementById("sim_captcha").addEventListener("input", toggleSubmit);
+  </script>
+</body>
+</html>

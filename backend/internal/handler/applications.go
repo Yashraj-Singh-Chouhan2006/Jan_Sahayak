@@ -1,8 +1,11 @@
 package handler
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -10,13 +13,15 @@ import (
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/middleware"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/pdf"
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/portal"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/store"
 	"github.com/go-chi/chi/v5"
 )
 
 // ApplicationHandler manages auto-filled drafts, manual review edits, PDF generation, and submissions.
 type ApplicationHandler struct {
-	Store store.Store
+	Store    store.Store
+	Registry *portal.Registry
 }
 
 type autofillReq struct {
@@ -181,6 +186,31 @@ func (h *ApplicationHandler) Update(w http.ResponseWriter, r *http.Request) {
 		handleStoreErr(w, err)
 		return
 	}
+
+	// If a live Playwright browser session is active for this application, hot-reload its plan JSON
+	// and enqueue a `refill` control event so newly supplied details auto-populate immediately.
+	absPlan := filepath.Join(os.TempDir(), "jansahayak-plan-"+app.ID+".json")
+	if _, statErr := os.Stat(absPlan); statErr == nil && h.Registry != nil {
+		entry := h.Registry.Get(scheme, app.SchemeSlug)
+		adapter := portal.ResolveAdapter(entry)
+		if updatedPlan, planErr := adapter.PreparePortalSession(r.Context(), &citizenSummary.Citizen, app, entry, portal.PreparePortalSessionRequest{
+			PortalConsent:          true,
+			AcknowledgeMediumRisks: true,
+		}); planErr == nil && updatedPlan != nil {
+			if scheme != nil && updatedPlan.SchemeNameEn == "" {
+				updatedPlan.SchemeNameEn = scheme.NameEn
+			}
+			if rawPlan, mErr := json.MarshalIndent(updatedPlan, "", "  "); mErr == nil {
+				_ = os.WriteFile(absPlan, rawPlan, 0o600)
+			}
+		}
+		ctrlPath := filepath.Join(os.TempDir(), "jansahayak-ctrl-"+app.ID+".jsonl")
+		if f, oErr := os.OpenFile(ctrlPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); oErr == nil {
+			_, _ = f.Write([]byte("{\"type\":\"refill\"}\n"))
+			_ = f.Close()
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{"application": app})
 }
 

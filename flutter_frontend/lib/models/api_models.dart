@@ -414,6 +414,10 @@ class MappedPortalField {
   final List<String> portalLabelHints;
   final String inputType;
   final String portalStep;
+  final String source;
+  final String sourceType;
+  final bool verified;
+  final double confidence;
 
   MappedPortalField({
     required this.internalField,
@@ -421,6 +425,10 @@ class MappedPortalField {
     required this.portalLabelHints,
     required this.inputType,
     required this.portalStep,
+    this.source = '',
+    this.sourceType = '',
+    this.verified = false,
+    this.confidence = 0,
   });
 
   factory MappedPortalField.fromJson(Map<String, dynamic> json) {
@@ -432,6 +440,10 @@ class MappedPortalField {
           .toList(),
       inputType: json['input_type']?.toString() ?? 'text',
       portalStep: json['portal_step']?.toString() ?? '',
+      source: json['source']?.toString() ?? '',
+      sourceType: json['source_type']?.toString() ?? '',
+      verified: json['verified'] == true,
+      confidence: (json['confidence'] is num) ? (json['confidence'] as num).toDouble() : 0,
     );
   }
 }
@@ -439,10 +451,12 @@ class MappedPortalField {
 class PortalSessionPlan {
   final String applicationId;
   final String schemeSlug;
+  final String portalFamily;
   final String integrationMethod;
   final String officialPortalUrl;
   final String applicationUrl;
   final String portalState;
+  final List<String> missingFields;
   final List<MappedPortalField> populatedFields;
   final List<String> humanRequiredGates;
   final List<String> humanInterventionSteps;
@@ -451,10 +465,12 @@ class PortalSessionPlan {
   PortalSessionPlan({
     required this.applicationId,
     required this.schemeSlug,
+    this.portalFamily = '',
     required this.integrationMethod,
     required this.officialPortalUrl,
     required this.applicationUrl,
     required this.portalState,
+    this.missingFields = const [],
     required this.populatedFields,
     required this.humanRequiredGates,
     required this.humanInterventionSteps,
@@ -462,13 +478,18 @@ class PortalSessionPlan {
   });
 
   factory PortalSessionPlan.fromJson(Map<String, dynamic> json) {
+    final val = json['validation'] is Map<String, dynamic> ? json['validation'] as Map<String, dynamic> : const {};
     return PortalSessionPlan(
       applicationId: json['application_id']?.toString() ?? '',
       schemeSlug: json['scheme_slug']?.toString() ?? '',
+      portalFamily: json['portal_family']?.toString() ?? '',
       integrationMethod: json['integration_method']?.toString() ?? '',
       officialPortalUrl: json['official_portal_url']?.toString() ?? '',
       applicationUrl: json['application_url']?.toString() ?? '',
       portalState: json['portal_state']?.toString() ?? '',
+      missingFields: (val['missing_fields'] as List<dynamic>? ?? [])
+          .map((e) => e.toString())
+          .toList(),
       populatedFields: (json['populated_fields'] as List<dynamic>? ?? [])
           .whereType<Map<String, dynamic>>()
           .map(MappedPortalField.fromJson)
@@ -480,6 +501,101 @@ class PortalSessionPlan {
           .map((e) => e.toString())
           .toList(),
       privacyNotice: json['privacy_notice']?.toString() ?? '',
+    );
+  }
+}
+
+class LiveFieldTelemetry {
+  final String fieldLabel;
+  final String fieldType;
+  final String domain;
+  final String canonicalKey;
+  final String source;
+  final double confidence;
+  final dynamic value;
+  final dynamic actualValue;
+  final String status;
+  final String displayStatus;
+  final String errorReason;
+
+  LiveFieldTelemetry({
+    required this.fieldLabel,
+    required this.fieldType,
+    required this.domain,
+    required this.canonicalKey,
+    required this.source,
+    required this.confidence,
+    this.value,
+    this.actualValue,
+    required this.status,
+    required this.displayStatus,
+    this.errorReason = '',
+  });
+
+  factory LiveFieldTelemetry.fromJson(Map<String, dynamic> json) {
+    return LiveFieldTelemetry(
+      fieldLabel: json['field_label']?.toString() ?? '',
+      fieldType: json['field_type']?.toString() ?? 'text',
+      domain: json['domain']?.toString() ?? '',
+      canonicalKey: json['canonical_key']?.toString() ?? '',
+      source: json['source']?.toString() ?? '',
+      confidence: (json['confidence'] is num) ? (json['confidence'] as num).toDouble() : 0,
+      value: json['value'],
+      actualValue: json['actual_value'],
+      status: json['status']?.toString() ?? '',
+      displayStatus: json['display_status']?.toString() ?? '',
+      errorReason: json['error_reason']?.toString() ?? '',
+    );
+  }
+}
+
+class LiveAgentTelemetry {
+  final String state;
+  final bool pending;
+  final String schemeName;
+  final String portalUrl;
+  final String aiProvider;
+  final String humanActionMessage;
+  final List<String> missingFields;
+  final List<String> barriersEncountered;
+  final List<String> validationErrors;
+  final List<LiveFieldTelemetry> fields;
+  final int totalDetected;
+  final int filledVerified;
+
+  LiveAgentTelemetry({
+    required this.state,
+    required this.pending,
+    this.schemeName = '',
+    this.portalUrl = '',
+    this.aiProvider = '',
+    this.humanActionMessage = '',
+    this.missingFields = const [],
+    this.barriersEncountered = const [],
+    this.validationErrors = const [],
+    this.fields = const [],
+    this.totalDetected = 0,
+    this.filledVerified = 0,
+  });
+
+  factory LiveAgentTelemetry.fromJson(Map<String, dynamic> json) {
+    final metrics = json['metrics'] is Map<String, dynamic> ? json['metrics'] as Map<String, dynamic> : const {};
+    return LiveAgentTelemetry(
+      state: json['state']?.toString() ?? 'DISCOVERING',
+      pending: json['pending'] == true,
+      schemeName: json['scheme_name']?.toString() ?? '',
+      portalUrl: json['portal_url']?.toString() ?? '',
+      aiProvider: json['ai_provider']?.toString() ?? '',
+      humanActionMessage: json['human_action_message']?.toString() ?? '',
+      missingFields: (json['missing_fields'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
+      barriersEncountered: (json['barriers_encountered'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
+      validationErrors: (json['validation_errors'] as List<dynamic>? ?? []).map((e) => e.toString()).toList(),
+      fields: (json['fields'] as List<dynamic>? ?? [])
+          .whereType<Map<String, dynamic>>()
+          .map(LiveFieldTelemetry.fromJson)
+          .toList(),
+      totalDetected: (metrics['total_fields_detected'] as num?)?.toInt() ?? 0,
+      filledVerified: (metrics['filled_verified_fields'] as num?)?.toInt() ?? 0,
     );
   }
 }

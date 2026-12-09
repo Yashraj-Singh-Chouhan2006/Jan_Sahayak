@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/gemini"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/middleware"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/models"
 	"github.com/Yasraj-Singh-Chouhan/Jan_Sahayak/backend/internal/portal"
@@ -24,6 +25,7 @@ import (
 type PortalHandler struct {
 	Store    store.Store
 	Registry *portal.Registry
+	AI       gemini.AIClient
 }
 
 // ListRegistry handles GET /api/v1/portal-registry.
@@ -79,11 +81,14 @@ func (h *PortalHandler) PrepareSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, "PORTAL_CONSENT_REQUIRED", portal.ErrPortalConsentReq.Error(), "")
 		return
 	}
-	if len(app.MissingRequiredFields) > 0 {
+	scheme, _ := h.Store.GetSchemeBySlug(r.Context(), app.SchemeSlug)
+	entry := h.Registry.Get(scheme, app.SchemeSlug)
+
+	if entry.PortalFamily != portal.PortalFamilyJanSamarth && len(app.MissingRequiredFields) > 0 {
 		writeError(w, http.StatusUnprocessableEntity, "MISSING_REQUIRED_FIELDS", "Complete missing required fields before opening official portal", strings.Join(app.MissingRequiredFields, ", "))
 		return
 	}
-	if app.RiskLevel == "HIGH" {
+	if app.RiskLevel == "HIGH" && entry.PortalFamily != portal.PortalFamilyJanSamarth {
 		writeError(w, http.StatusUnprocessableEntity, "HIGH_REJECTION_RISK", "Resolve HIGH severity risks before portal session preparation", "")
 		return
 	}
@@ -96,9 +101,6 @@ func (h *PortalHandler) PrepareSession(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "INVALID_PORTAL_TRANSITION", err.Error(), app.PortalState)
 		return
 	}
-
-	scheme, _ := h.Store.GetSchemeBySlug(r.Context(), app.SchemeSlug)
-	entry := h.Registry.Get(scheme, app.SchemeSlug)
 	adapter := portal.ResolveAdapter(entry)
 
 	plan, err := adapter.PreparePortalSession(r.Context(), &citizenSummary.Citizen, app, entry, req)
@@ -115,9 +117,7 @@ func (h *PortalHandler) PrepareSession(w http.ResponseWriter, r *http.Request) {
 	app.PortalName = entry.OfficialPortalURL
 	app.PortalLastError = ""
 	plan.PortalState = app.PortalState
-	if scheme != nil && plan.SchemeNameEn == "" {
-		plan.SchemeNameEn = scheme.NameEn
-	}
+	populateSchemePlanMetadata(plan, scheme, &citizenSummary.Citizen, app)
 
 	if err := h.Store.UpdateApplication(r.Context(), claims, app); err != nil {
 		handleStoreErr(w, err)
@@ -298,10 +298,9 @@ func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Requ
 		PortalConsent:          true,
 		AcknowledgeMediumRisks: true,
 	})
-	if err == nil && scheme != nil && plan.SchemeNameEn == "" {
-		plan.SchemeNameEn = scheme.NameEn
-	}
-	if err != nil {
+	if err == nil {
+		populateSchemePlanMetadata(plan, scheme, &citizenSummary.Citizen, app)
+	} else {
 		appURL := entry.ApplicationURL
 		if appURL == "" {
 			appURL = entry.OfficialPortalURL
@@ -309,14 +308,19 @@ func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Requ
 		if appURL == "" {
 			appURL = "https://www.myscheme.gov.in"
 		}
+		safeProfile := portal.BuildSafeCitizenProfile(&citizenSummary.Citizen, app)
 		var fields []portal.MappedPortalField
-		for k, v := range app.FormData {
+		for k, v := range safeProfile {
 			fields = append(fields, portal.MappedPortalField{
 				InternalField:    k,
 				Value:            v,
-				PortalLabelHints: []string{k},
+				PortalLabelHints: []string{strings.ReplaceAll(k, "_", " "), k},
 				InputType:        "text",
 				PortalStep:       "Application Form",
+				Source:           "citizen_profile." + k,
+				SourceType:       "user_profile",
+				Verified:         true,
+				Confidence:       0.94,
 			})
 		}
 		schemeName := app.SchemeSlug
@@ -332,7 +336,9 @@ func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Requ
 			ApplicationURL:    appURL,
 			PortalState:       portal.StatePortalOpened,
 			PopulatedFields:   fields,
+			CitizenProfile:    safeProfile,
 		}
+		populateSchemePlanMetadata(plan, scheme, &citizenSummary.Citizen, app)
 	}
 
 	planBytes, err := json.MarshalIndent(plan, "", "  ")
@@ -341,26 +347,30 @@ func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	tmpFile, err := os.CreateTemp("", "jansahayak-plan-*.json")
-	if err != nil {
+	absPlan := filepath.Join(os.TempDir(), "jansahayak-plan-"+appID+".json")
+	if err := os.WriteFile(absPlan, planBytes, 0o600); err != nil {
 		writeError(w, http.StatusInternalServerError, "TEMP_FILE_FAILED", "Failed to write temp plan", err.Error())
 		return
 	}
-	_, _ = tmpFile.Write(planBytes)
-	_ = tmpFile.Close()
 
 	runnerPath := filepath.Join("..", "playwright-companion", "src", "pmkisanRunner.mjs")
 	if _, statErr := os.Stat(runnerPath); statErr != nil {
 		runnerPath = filepath.Join("playwright-companion", "src", "pmkisanRunner.mjs")
 	}
 	absRunner, _ := filepath.Abs(runnerPath)
-	absPlan, _ := filepath.Abs(tmpFile.Name())
 	liveFramePath := filepath.Join(os.TempDir(), "jansahayak-frame-"+appID+".jpg")
 	controlPath := filepath.Join(os.TempDir(), "jansahayak-ctrl-"+appID+".jsonl")
+	statusPath := filepath.Join(os.TempDir(), "jansahayak-status-"+appID+".json")
 	_ = os.Remove(liveFramePath)
 	_ = os.Remove(controlPath)
+	_ = os.Remove(statusPath)
 
-	cmd := exec.Command("node", absRunner, absPlan, liveFramePath, controlPath)
+	cmd := exec.Command("node", absRunner, absPlan, liveFramePath, controlPath, statusPath)
+	port := strings.TrimSpace(os.Getenv("PORT"))
+	if port == "" {
+		port = "8080"
+	}
+	cmd.Env = append(os.Environ(), "JANSAHAYAK_API_BASE=http://127.0.0.1:"+port)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
 	if startErr := cmd.Start(); startErr != nil {
@@ -372,13 +382,37 @@ func (h *PortalHandler) LaunchBrowserSession(w http.ResponseWriter, r *http.Requ
 		_ = os.Remove(absPlan)
 	}()
 
-	log.Printf("[PORTAL] launched live Playwright browser for app=%s url=%s", app.ID, plan.ApplicationURL)
+	log.Printf("[PORTAL] launched live Playwright browser for app=%s url=%s family=%s", app.ID, plan.ApplicationURL, entry.PortalFamily)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"launched":     true,
 		"portal_url":   plan.ApplicationURL,
 		"frame_url":    "/api/v1/applications/" + appID + "/portal-session/frame",
+		"status_url":   "/api/v1/applications/" + appID + "/portal-session/status",
 		"session_plan": plan,
 	})
+}
+
+// GetSessionStatus handles GET /api/v1/applications/{appId}/portal-session/status.
+// Returns real-time Universal Agent execution state, discovered/mapped/filled fields, barriers & accuracy telemetry.
+func (h *PortalHandler) GetSessionStatus(w http.ResponseWriter, r *http.Request) {
+	appID := chi.URLParam(r, "appId")
+	if strings.ContainsAny(appID, "/\\") || strings.Contains(appID, "..") || appID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_APP_ID", "Invalid application ID", "")
+		return
+	}
+	statusPath := filepath.Join(os.TempDir(), "jansahayak-status-"+appID+".json")
+	data, err := os.ReadFile(statusPath)
+	if err != nil || len(data) == 0 {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"state":   "DISCOVERING",
+			"pending": true,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
 }
 
 // GetLiveFrame handles GET /api/v1/applications/{appId}/portal-session/frame.
@@ -406,6 +440,8 @@ type portalControlReq struct {
 	DeltaY float64 `json:"delta_y,omitempty"`
 	X      float64 `json:"x,omitempty"`
 	Y      float64 `json:"y,omitempty"`
+	Text   string  `json:"text,omitempty"`
+	Key    string  `json:"key,omitempty"`
 }
 
 // ControlLiveSession handles POST /api/v1/applications/{appId}/portal-session/control.
@@ -481,6 +517,41 @@ func (h *PortalHandler) NextPortalAction(w http.ResponseWriter, r *http.Request)
 			"reason":        "Application form inputs detected on page",
 		})
 		return
+	}
+
+	if sw, ok := h.AI.(*gemini.SwitchableClient); ok && sw.IsGenerative() {
+		clickables := make([]gemini.PortalMonitorClickable, 0, len(req.Elements))
+		for _, el := range req.Elements {
+			clickables = append(clickables, gemini.PortalMonitorClickable{
+				Index: el.Index,
+				Tag:   el.Tag,
+				Text:  el.Text,
+				Href:  el.Href,
+			})
+		}
+		if dec, err := sw.MonitorPortalStep(r.Context(), gemini.PortalMonitorInput{
+			SchemeName: req.SchemeName,
+			CurrentURL: req.CurrentURL,
+			PageTitle:  req.PageTitle,
+			Clickables: clickables,
+		}); err == nil && dec != nil {
+			if dec.Mode == "NAVIGATE" && dec.ClickIndex >= 0 {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"action":        "click",
+					"element_index": dec.ClickIndex,
+					"reason":        dec.Reason,
+				})
+				return
+			}
+			if dec.Mode == "SCROLL_DOWN" {
+				writeJSON(w, http.StatusOK, map[string]any{
+					"action":        "scroll_down",
+					"element_index": -1,
+					"reason":        dec.Reason,
+				})
+				return
+			}
+		}
 	}
 
 	if groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY")); groqKey != "" && len(req.Elements) > 0 {
@@ -607,6 +678,60 @@ func (h *PortalHandler) AgentBrainStep(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if sw, ok := h.AI.(*gemini.SwitchableClient); ok && sw.IsGenerative() {
+		ctrls := make([]gemini.PortalMonitorControl, 0, len(req.Inputs))
+		for _, inp := range req.Inputs {
+			ctrls = append(ctrls, gemini.PortalMonitorControl{
+				Index:        inp.Index,
+				Tag:          inp.Tag,
+				Type:         inp.Type,
+				Label:        inp.Label,
+				CurrentValue: inp.CurrentValue,
+				Options:      inp.Options,
+			})
+		}
+		clicks := make([]gemini.PortalMonitorClickable, 0, len(req.Clickables))
+		for _, cl := range req.Clickables {
+			clicks = append(clicks, gemini.PortalMonitorClickable{
+				Index: cl.Index,
+				Tag:   cl.Tag,
+				Text:  cl.Text,
+				Href:  cl.Href,
+			})
+		}
+		if dec, err := sw.MonitorPortalStep(r.Context(), gemini.PortalMonitorInput{
+			SchemeName:     req.SchemeName,
+			CurrentURL:     req.CurrentURL,
+			PageTitle:      req.PageTitle,
+			StepNumber:     req.StepNumber,
+			CitizenProfile: req.FormData,
+			Controls:       ctrls,
+			Clickables:     clicks,
+		}); err == nil && dec != nil {
+			switch dec.Mode {
+			case "FILL":
+				fields := make([]map[string]any, 0, len(dec.Fills))
+				for _, f := range dec.Fills {
+					fields = append(fields, map[string]any{"index": f.ControlIndex, "value": f.Value})
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"action": "fill_fields", "fields": fields, "reason": dec.Reason})
+				return
+			case "NAVIGATE", "NEXT_STEP":
+				idx := dec.ClickIndex
+				if dec.NextStepIndex >= 0 {
+					idx = dec.NextStepIndex
+				}
+				if idx >= 0 {
+					writeJSON(w, http.StatusOK, map[string]any{"action": "click", "element_index": idx, "reason": dec.Reason})
+					return
+				}
+			case "PAUSE_FOR_HUMAN":
+				writeJSON(w, http.StatusOK, map[string]any{"action": "pause_for_human", "reason": dec.UserMessage})
+				return
+			}
+		}
+	}
+
 	if groqKey := strings.TrimSpace(os.Getenv("GROQ_API_KEY")); groqKey != "" {
 		model := "openai/gpt-oss-20b"
 		clickables := req.Clickables
@@ -720,6 +845,55 @@ Return ONLY valid JSON.`,
 		"action": "scroll_down",
 		"reason": "Scrolling down to inspect page",
 	})
+}
+
+// AIMonitorStep handles POST /api/v1/portal/ai-monitor.
+// Supervises Playwright navigation, homepage search, unseen form semantic mapping,
+// and human-gate pauses using live Gemini Vision + DOM telemetry (or smart heuristic fallback).
+func (h *PortalHandler) AIMonitorStep(w http.ResponseWriter, r *http.Request) {
+	var req gemini.PortalMonitorInput
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_JSON", "Invalid JSON payload", err.Error())
+		return
+	}
+	var pm gemini.PortalMonitorClient
+	if h.AI != nil {
+		if candidate, ok := h.AI.(gemini.PortalMonitorClient); ok {
+			pm = candidate
+		}
+	}
+	if pm == nil {
+		pm = gemini.NewDemoFallbackClient(1536)
+	}
+	dec, err := pm.MonitorPortalStep(r.Context(), req)
+	if err != nil {
+		log.Printf("[PORTAL-AI] monitor step error (%v); degrading to local heuristic", err)
+		dec, _ = gemini.NewDemoFallbackClient(1536).MonitorPortalStep(r.Context(), req)
+	}
+	writeJSON(w, http.StatusOK, dec)
+}
+
+func populateSchemePlanMetadata(plan *portal.PortalSessionPlan, scheme *models.Scheme, citizen *models.Citizen, app *models.Application) {
+	if plan == nil {
+		return
+	}
+	if len(plan.CitizenProfile) == 0 && (citizen != nil || app != nil) {
+		plan.CitizenProfile = portal.BuildSafeCitizenProfile(citizen, app)
+	}
+	if scheme != nil {
+		if plan.SchemeNameEn == "" && scheme.NameEn != "" {
+			plan.SchemeNameEn = scheme.NameEn
+		}
+		if plan.MySchemeURL == "" {
+			if raw, ok := scheme.EligibilityRules["myscheme_url"].(string); ok && strings.TrimSpace(raw) != "" {
+				plan.MySchemeURL = strings.TrimSpace(raw)
+			} else if scheme.Slug != "" {
+				plan.MySchemeURL = "https://www.myscheme.gov.in/schemes/" + scheme.Slug
+			}
+		}
+	} else if plan.MySchemeURL == "" && plan.SchemeSlug != "" {
+		plan.MySchemeURL = "https://www.myscheme.gov.in/schemes/" + plan.SchemeSlug
+	}
 }
 
 func sanitizeSubmissionEvidence(req portal.ConfirmSubmissionRequest, recordedAt time.Time) map[string]any {

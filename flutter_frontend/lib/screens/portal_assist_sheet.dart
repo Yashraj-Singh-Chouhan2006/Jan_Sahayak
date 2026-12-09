@@ -52,19 +52,24 @@ class _PortalAssistView extends StatefulWidget {
 
 class _PortalAssistViewState extends State<_PortalAssistView> {
   PortalSessionPlan? _plan;
+  LiveAgentTelemetry? _telemetry;
   String _portalUrl = '';
   String _portalName = '';
   bool _loading = true;
   bool _launchingLive = false;
   bool _liveLaunched = false;
+  bool _savingMissing = false;
   String? _warningNote;
   bool _confirming = false;
   Timer? _frameTimer;
+  Timer? _statusTimer;
   int _frameTick = 0;
   int _mobileSubTab = 0; // 0 = Live Browser, 1 = Auto-Filled Fields
 
   final _refCtrl = TextEditingController();
   final _ackCtrl = TextEditingController();
+  final _browserTextCtrl = TextEditingController();
+  final Map<String, TextEditingController> _missingCtrls = {};
 
   @override
   void initState() {
@@ -75,23 +80,38 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
   @override
   void dispose() {
     _frameTimer?.cancel();
+    _statusTimer?.cancel();
+    if (_liveLaunched) {
+      unawaited(widget.api.sendPortalControl(widget.application.id, type: 'close'));
+    }
     _refCtrl.dispose();
     _ackCtrl.dispose();
+    _browserTextCtrl.dispose();
+    for (final c in _missingCtrls.values) {
+      c.dispose();
+    }
     super.dispose();
   }
 
-  Future<void> _prepare() async {
-    setState(() {
-      _loading = true;
-      _warningNote = null;
-    });
+  Future<void> _prepare({bool showSpinner = true}) async {
+    if (showSpinner) {
+      setState(() {
+        _loading = true;
+        _warningNote = null;
+      });
+    }
     try {
       final plan = await widget.api.preparePortalSession(widget.application.id);
       if (!mounted) return;
       final url = plan.applicationUrl.isNotEmpty ? plan.applicationUrl : plan.officialPortalUrl;
+      for (final m in plan.missingFields) {
+        _missingCtrls.putIfAbsent(m, () => TextEditingController());
+      }
       setState(() {
         _plan = plan;
-        _portalUrl = url;
+        if (!_liveLaunched || _portalUrl.isEmpty) {
+          _portalUrl = url;
+        }
         _portalName = plan.schemeSlug;
         _loading = false;
       });
@@ -103,7 +123,9 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
             ? entry['application_url'].toString()
             : (entry['official_portal_url']?.toString() ?? 'https://www.myscheme.gov.in');
         setState(() {
-          _portalUrl = url;
+          if (!_liveLaunched || _portalUrl.isEmpty) {
+            _portalUrl = url;
+          }
           _portalName = entry['portal_name']?.toString() ?? widget.application.schemeSlug;
           _warningNote = e.toString().replaceFirst('Exception: ', '');
           _loading = false;
@@ -111,13 +133,28 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
       } catch (_) {
         if (!mounted) return;
         setState(() {
-          _portalUrl = 'https://www.myscheme.gov.in';
+          if (!_liveLaunched || _portalUrl.isEmpty) {
+            _portalUrl = 'https://www.myscheme.gov.in';
+          }
           _portalName = widget.application.schemeSlug;
           _warningNote = e.toString().replaceFirst('Exception: ', '');
           _loading = false;
         });
       }
     }
+  }
+
+  Future<void> _pollStatus() async {
+    try {
+      final st = await widget.api.getPortalSessionStatus(widget.application.id);
+      if (!mounted) return;
+      setState(() {
+        _telemetry = st;
+        if (st.portalUrl.isNotEmpty && st.portalUrl != _portalUrl) {
+          _portalUrl = st.portalUrl;
+        }
+      });
+    } catch (_) {}
   }
 
   Future<void> _launchLiveAutoApply() async {
@@ -133,9 +170,14 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
         }
       });
       _frameTimer?.cancel();
-      _frameTimer = Timer.periodic(const Duration(milliseconds: 240), (_) {
+      _frameTimer = Timer.periodic(const Duration(milliseconds: 260), (_) {
         if (mounted) setState(() => _frameTick++);
       });
+      _statusTimer?.cancel();
+      _statusTimer = Timer.periodic(const Duration(milliseconds: 900), (_) {
+        if (mounted) _pollStatus();
+      });
+      _pollStatus();
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Live Chrome/Edge Auto-Fill launched! Complete OTP/CAPTCHA & Submit in browser.'),
@@ -148,6 +190,43 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
       );
     } finally {
       if (mounted) setState(() => _launchingLive = false);
+    }
+  }
+
+  Future<void> _saveMissingFields() async {
+    final updates = <String, dynamic>{};
+    for (final entry in _missingCtrls.entries) {
+      final v = entry.value.text.trim();
+      if (v.isNotEmpty) updates[entry.key] = v;
+    }
+    if (updates.isEmpty) return;
+    setState(() => _savingMissing = true);
+    try {
+      final merged = Map<String, dynamic>.from(widget.application.formData)..addAll(updates);
+      await widget.api.updateApplicationFormData(widget.application.id, merged);
+      if (_liveLaunched) {
+        await widget.api.sendPortalControl(widget.application.id, type: 'refill').catchError((_) {});
+        _pollStatus();
+      }
+      widget.onUpdated?.call();
+      await _prepare(showSpinner: false);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _liveLaunched
+                ? 'Saved! Live browser is re-applying updated details automatically.'
+                : 'Saved missing details into draft. Launch Live Auto-Fill to apply.',
+          ),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Save failed: $e')),
+      );
+    } finally {
+      if (mounted) setState(() => _savingMissing = false);
     }
   }
 
@@ -347,7 +426,52 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
             ),
           ),
           const SizedBox(height: 8),
-          if (_liveLaunched)
+          if (_telemetry != null)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: _telemetry!.state == 'AUTHENTICATION_REQUIRED' || _telemetry!.state == 'FAILED'
+                    ? const Color(0xFFFEF2F2)
+                    : _telemetry!.state == 'WAITING_FOR_USER'
+                        ? const Color(0xFFFFFBEB)
+                        : const Color(0xFFEBF9F3),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: _telemetry!.state == 'AUTHENTICATION_REQUIRED'
+                      ? AppTheme.crimsonRisk.withValues(alpha: 0.45)
+                      : AppTheme.cardBorder,
+                ),
+              ),
+              child: Row(
+                children: [
+                  Chip(
+                    label: Text(_telemetry!.state, style: const TextStyle(fontSize: 11, fontWeight: FontWeight.w700)),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          _telemetry!.humanActionMessage.isNotEmpty
+                              ? _telemetry!.humanActionMessage
+                              : 'Discovered ${_telemetry!.totalDetected} fields • Filled ${_telemetry!.filledVerified}',
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
+                        if (_telemetry!.aiProvider.isNotEmpty)
+                          Text(
+                            'Supervisor: ${_telemetry!.aiProvider}',
+                            style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary, fontWeight: FontWeight.w600),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          if (_liveLaunched) ...[
             Expanded(
               child: ClipRRect(
                 borderRadius: BorderRadius.circular(12),
@@ -464,8 +588,54 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
                   ),
                 ),
               ),
-            )
-          else
+            ),
+            const SizedBox(height: 6),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppTheme.cardBorder),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _browserTextCtrl,
+                      decoration: const InputDecoration(
+                        hintText: 'Click an input above (OTP / Captcha / Box), type here and press Send...',
+                        isDense: true,
+                        border: InputBorder.none,
+                      ),
+                      onSubmitted: (val) async {
+                        if (val.trim().isEmpty) return;
+                        await widget.api.sendPortalControl(widget.application.id, type: 'text', text: val);
+                        _browserTextCtrl.clear();
+                      },
+                    ),
+                  ),
+                  ElevatedButton(
+                    onPressed: () async {
+                      final val = _browserTextCtrl.text;
+                      if (val.trim().isEmpty) return;
+                      await widget.api.sendPortalControl(widget.application.id, type: 'text', text: val);
+                      _browserTextCtrl.clear();
+                    },
+                    child: const Text('Send Text'),
+                  ),
+                  const SizedBox(width: 6),
+                  OutlinedButton.icon(
+                    onPressed: () async {
+                      await widget.api.sendPortalControl(widget.application.id, type: 'refill');
+                      await _pollStatus();
+                    },
+                    icon: const Icon(Icons.refresh_rounded, size: 15),
+                    label: const Text('Re-Scan & Fill'),
+                  ),
+                ],
+              ),
+            ),
+          ] else
             Expanded(
               child: Card(
                 child: Padding(
@@ -548,7 +718,29 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
     );
   }
 
+  Color _statusChipColor(String displayStatus) {
+    switch (displayStatus) {
+      case 'Successfully filled':
+        return AppTheme.emeraldVerified;
+      case 'Verification required':
+        return AppTheme.crimsonRisk;
+      case 'Validation failed':
+        return AppTheme.crimsonRisk;
+      case 'Information missing':
+      case 'Awaiting user input':
+      case 'Needs manual review':
+        return AppTheme.amberWarning;
+      default:
+        return AppTheme.primaryIndigo;
+    }
+  }
+
   Widget _buildAutofillSidebar(List<MappedPortalField> fields) {
+    final liveFields = _telemetry?.fields ?? const [];
+    final missingList = _telemetry?.missingFields.isNotEmpty == true
+        ? _telemetry!.missingFields
+        : (_plan?.missingFields ?? const []);
+
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -563,10 +755,60 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
             ),
             child: Text(_warningNote!, style: const TextStyle(fontSize: 12, color: AppTheme.amberWarning)),
           ),
+        if (_telemetry != null && _telemetry!.barriersEncountered.isNotEmpty)
+          Container(
+            margin: const EdgeInsets.only(bottom: 10),
+            padding: const EdgeInsets.all(10),
+            decoration: BoxDecoration(
+              color: const Color(0xFFFEF2F2),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: AppTheme.crimsonRisk.withValues(alpha: 0.35)),
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Verification Required (Manual Only)', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 12.5, color: AppTheme.crimsonRisk)),
+                const SizedBox(height: 4),
+                Text(
+                  'Complete cleanly in the browser: ${_telemetry!.barriersEncountered.join(", ")}',
+                  style: const TextStyle(fontSize: 12),
+                ),
+              ],
+            ),
+          ),
+        if (missingList.isNotEmpty) ...[
+          const Text('Supply Missing Information', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 13.5, color: AppTheme.amberWarning)),
+          const SizedBox(height: 6),
+          ...missingList.take(5).map((mKey) {
+            final ctrl = _missingCtrls.putIfAbsent(mKey, () => TextEditingController());
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: TextField(
+                controller: ctrl,
+                decoration: InputDecoration(
+                  labelText: mKey,
+                  isDense: true,
+                ),
+              ),
+            );
+          }),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              onPressed: _savingMissing ? null : _saveMissingFields,
+              icon: const Icon(Icons.save_rounded, size: 16),
+              label: Text(_savingMissing ? 'Saving...' : 'Save Missing Info'),
+            ),
+          ),
+          const Divider(height: 20),
+        ],
         Row(
           children: [
-            const Expanded(
-              child: Text('Auto-Filled Fields', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+            Expanded(
+              child: Text(
+                liveFields.isNotEmpty ? 'Live Discovered Fields (${liveFields.length})' : 'Mapped Profile Fields',
+                style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+              ),
             ),
             TextButton.icon(
               onPressed: () {
@@ -579,47 +821,98 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
                 _copyText('Autofill JSON', payload);
               },
               icon: const Icon(Icons.copy_all_rounded, size: 15),
-              label: const Text('Copy JSON'),
+              label: const Text('JSON'),
             ),
           ],
         ),
         const SizedBox(height: 6),
-        ...fields.map((f) {
-          final valStr = '${f.value ?? ""}';
-          return Container(
-            margin: const EdgeInsets.only(bottom: 6),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-            decoration: BoxDecoration(
-              color: Colors.white,
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: AppTheme.cardBorder),
-            ),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
+        if (liveFields.isNotEmpty)
+          ...liveFields.map((lf) {
+            final col = _statusChipColor(lf.displayStatus);
+            final displayVal = lf.actualValue ?? lf.value ?? '';
+            return Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: col.withValues(alpha: 0.4)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
                     children: [
-                      Text(
-                        f.portalLabelHints.isNotEmpty ? f.portalLabelHints.first : f.internalField,
-                        style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+                      Expanded(
+                        child: Text(
+                          lf.fieldLabel,
+                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+                        ),
                       ),
-                      Text(
-                        valStr.isEmpty ? '-' : valStr,
-                        style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: col.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(6),
+                        ),
+                        child: Text(
+                          lf.displayStatus,
+                          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: col),
+                        ),
                       ),
                     ],
                   ),
-                ),
-                IconButton(
-                  onPressed: valStr.isEmpty ? null : () => _copyText(f.internalField, valStr),
-                  icon: const Icon(Icons.copy_rounded, size: 16),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
-            ),
-          );
-        }),
+                  if ('$displayVal'.isNotEmpty) ...[
+                    const SizedBox(height: 3),
+                    Text('Value: $displayVal', style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
+                  ],
+                  if (lf.source.isNotEmpty)
+                    Text('Source: ${lf.source} (${(lf.confidence * 100).round()}%)', style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary)),
+                  if (lf.errorReason.isNotEmpty)
+                    Text(lf.errorReason, style: TextStyle(fontSize: 11, color: col)),
+                ],
+              ),
+            );
+          })
+        else
+          ...fields.map((f) {
+            final valStr = '${f.value ?? ""}';
+            return Container(
+              margin: const EdgeInsets.only(bottom: 6),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: AppTheme.cardBorder),
+              ),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          f.portalLabelHints.isNotEmpty ? f.portalLabelHints.first : f.internalField,
+                          style: const TextStyle(fontSize: 11, color: AppTheme.textSecondary),
+                        ),
+                        Text(
+                          valStr.isEmpty ? (f.verified ? '-' : 'Needs Review / Missing') : valStr,
+                          style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                        ),
+                        if (f.source.isNotEmpty)
+                          Text('${f.source} • ${f.verified ? "Verified" : "Unverified"}', style: const TextStyle(fontSize: 10.5, color: AppTheme.textSecondary)),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    onPressed: valStr.isEmpty ? null : () => _copyText(f.internalField, valStr),
+                    icon: const Icon(Icons.copy_rounded, size: 16),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                ],
+              ),
+            );
+          }),
         const SizedBox(height: 12),
         const Text('Confirm Official Submission', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
         const SizedBox(height: 6),
@@ -627,7 +920,7 @@ class _PortalAssistViewState extends State<_PortalAssistView> {
           controller: _refCtrl,
           decoration: const InputDecoration(
             labelText: 'Reference / Ack No.',
-            hintText: 'e.g. PMK-2026-849201',
+            hintText: 'e.g. JS-OFF-2026-849201',
           ),
         ),
         const SizedBox(height: 8),

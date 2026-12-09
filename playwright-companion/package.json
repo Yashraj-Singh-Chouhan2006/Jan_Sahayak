@@ -7,7 +7,7 @@
   "scripts": {
     "assist": "node src/pmkisanRunner.mjs",
     "sim": "node sim/server.mjs",
-    "test": "node --test test/pmkisanFlow.test.mjs test/stage2Sim.test.mjs"
+    "test": "node --test test/pmkisanFlow.test.mjs test/stage2Sim.test.mjs test/universalJanSamarth.test.mjs test/multiPortalE2E.test.mjs"
   },
   "dependencies": {
     "playwright-core": "^1.50.0"

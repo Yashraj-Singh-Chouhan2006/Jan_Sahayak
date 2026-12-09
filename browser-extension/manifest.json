@@ -1,13 +1,16 @@
 {
   "manifest_version": 3,
   "name": "JanSahayak Portal Co-Pilot",
-  "version": "0.3.0",
-  "description": "User-controlled assistive form co-pilot for PM-KISAN (live Stage 1 RegistrationFormupdated.aspx and local Stage 2 simulation). Stops strictly at Aadhaar, CAPTCHA, OTP, Consent, and Submit.",
+  "version": "0.3.1",
+  "description": "User-controlled assistive form co-pilot for JanSamarth, PM-KISAN, and local simulations. Stops strictly at Aadhaar, CAPTCHA, OTP, Consent, and Submit.",
   "permissions": ["activeTab", "scripting", "storage"],
   "host_permissions": [
     "https://pmkisan.gov.in/*",
+    "https://www.jansamarth.in/*",
     "http://localhost:3000/*",
     "http://127.0.0.1:3000/*",
+    "http://localhost:3005/*",
+    "http://127.0.0.1:3005/*",
     "http://127.0.0.1/*",
     "http://localhost/*"
   ],
@@ -16,15 +19,23 @@
   },
   "content_scripts": [
     {
-      "matches": ["http://localhost:3000/*", "http://127.0.0.1:3000/*"],
+      "matches": [
+        "http://localhost:3000/*",
+        "http://127.0.0.1:3000/*",
+        "http://localhost:3005/*",
+        "http://127.0.0.1:3005/*"
+      ],
       "js": ["bridge.js"],
       "run_at": "document_idle"
     },
     {
       "matches": [
         "https://pmkisan.gov.in/*",
+        "https://www.jansamarth.in/*",
         "http://127.0.0.1/pmkisan-stage2-sim*",
-        "http://localhost/pmkisan-stage2-sim*"
+        "http://localhost/pmkisan-stage2-sim*",
+        "http://127.0.0.1/jansamarth-sim*",
+        "http://localhost/jansamarth-sim*"
       ],
       "js": ["content.js"],
       "run_at": "document_idle"

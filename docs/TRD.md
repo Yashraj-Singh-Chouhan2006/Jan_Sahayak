@@ -479,4 +479,13 @@ All `/api/v1/*` endpoints require `Authorization: Bearer <supabase_access_token>
 - **`GET /api/v1/voice/tts?lang=&text=`**: Streams synthesized `audio/mpeg` in the selected Indian language.
 - **`POST /api/v1/applications/{appId}/portal-session/launch`**: Spawns `playwright-companion/src/pmkisanRunner.mjs` with `plan.json`, `liveFrame.jpg`, and `controlEvents.jsonl`.
 - **`GET /api/v1/applications/{appId}/portal-session/frame`**: Streams live 5 FPS JPEG frames of the Playwright browser into the Flutter In-App Browser view.
-- **`POST /api/v1/applications/{appId}/portal-session/control`**: Queues `scroll` (`delta_y`) and `click` (`x`, `y`) events from Flutter into the active Playwright session.
+- **`POST /api/v1/applications/{appId}/portal-session/control`**: Queues `scroll` (`delta_y`) and `click` (`x`, `y`), `text`, and `key` events from Flutter into the active Playwright session.
+
+---
+
+## 10. Universal Scheme-Aware JanSamarth Adaptive Engine (v2.1)
+
+- **Multi-Scheme Configuration Registry** (`playwright-companion/src/schemeConfigs.mjs`, `backend/internal/portal/jansamarth.go`): Config-driven entries (`pm-mudra`, `pm-svanidhi`, `pmegp`, `kcc`, `aif`, `startup-india`, `pm-kisan`) holding landing URLs, eligibility branch radios, required canonical keys, conditional dependencies, and human verification barriers.
+- **Multi-Signal Form Understanding** (`playwright-companion/src/formUnderstanding.mjs`): Document-order DOM traversal across Angular Material (`mat-select`, `mat-radio-group`, `mat-checkbox`) and native controls paired with `ariaSnapshot()` and CDP `Accessibility.getFullAXTree`, semantic domain classification, and barrier detection.
+- **Strict Provenance Profile Mapper** (`playwright-companion/src/profileMapper.mjs`): Matches verified profile/business/user inputs and verified vault fields with weighted direct-label priority (`0.99` exact, `0.80-0.985` primary signal, `<=0.895` container headings), enforces `needs_manual_review` on unverified OCR extractions, and flags source disagreements as `conflict`.
+- **Execution State Machine & Live Telemetry** (`playwright-companion/src/universalAgent.mjs`, `GET /api/v1/applications/{appId}/portal-session/status`): Executes `DISCOVERING -> IDENTIFYING_SCHEME -> INSPECTING_FORM -> MAPPING_FIELDS -> FILLING_FORM -> VERIFYING_FIELDS -> WAITING_FOR_USER / AUTHENTICATION_REQUIRED / COMPLETED / FAILED`, commits Indian currency inputs via `Tab` blur, halts cleanly on CAPTCHA/OTP/Login/Aadhaar/Consent/Submit, and surfaces live field status telemetry inside Flutter (`flutter_frontend/lib/screens/portal_assist_sheet.dart`). See [JANSAMARTH_RECONNAISSANCE.md](./JANSAMARTH_RECONNAISSANCE.md).

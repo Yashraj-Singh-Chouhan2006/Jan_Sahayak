@@ -189,3 +189,40 @@ func TestPMKisanAdapterValidationDependenciesAndPIIMinimization(t *testing.T) {
 		t.Fatalf("expected ErrOfficialAPINotAvail, got %v", err)
 	}
 }
+
+func TestBuildSafeCitizenProfile_DerivedFactsAndUnverifiedExclusion(t *testing.T) {
+	citizen := &models.Citizen{
+		ID:        "c-student",
+		FullName:  "Priya Sharma",
+		Phone:     "+919981234567",
+		StateCode: "MP",
+		District:  "Indore",
+		ProfileData: map[string]any{
+			"dob":                 "2001-11-22",
+			"gender":              "Female",
+			"occupation":          "Startup Founder & Postgraduate Student",
+			"ex_serviceman_or_ph": false,
+			"annual_income_inr":   180000,
+			"ration_card_number":  "MP-IND-991042",
+			"unverified_field":    "SHOULD_NOT_APPEAR",
+		},
+		ProfileProvenance: map[string]models.ProvenanceEntry{
+			"dob":              {Source: "vault:aadhaar", Verified: true, Confidence: 0.99},
+			"unverified_field": {Source: "vault:unverified_ocr", Verified: false, Confidence: 0.8},
+		},
+	}
+
+	safe := portal.BuildSafeCitizenProfile(citizen, nil)
+	if _, leaked := safe["unverified_field"]; leaked {
+		t.Fatalf("unverified OCR field leaked into BuildSafeCitizenProfile")
+	}
+	if age, ok := safe["age"].(int); !ok || age < 20 || age > 35 {
+		t.Fatalf("expected realistic computed age from dob 2001-11-22, got %v", safe["age"])
+	}
+	if safe["state_name"] != "Madhya Pradesh" || safe["state_abbr"] != "MP" {
+		t.Fatalf("expected state_name='Madhya Pradesh' and state_abbr='MP', got name=%v abbr=%v", safe["state_name"], safe["state_abbr"])
+	}
+	if safe["is_student"] != true || safe["is_differently_abled"] != false || safe["has_ration_card"] != true || safe["is_low_income"] != true {
+		t.Fatalf("unexpected derived booleans: %+v", safe)
+	}
+}

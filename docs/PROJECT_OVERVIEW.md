@@ -29,11 +29,11 @@ Millions of eligible Indian citizens miss central and state welfare schemes (suc
 
 | Directory | Stack | Purpose |
 |---|---|---|
-| `backend/` | **Go `1.27+`**, `chi/v5`, `pgx/v5`, `pgvector-go`, `fpdf` | REST API (`:8081`), Hybrid RAG (BM25 + Vector), Switchable AI (**Groq `openai/gpt-oss-120b`**, Gemini, Ollama, Local Fallback), OCR & Cross-Doc Verifier, PDF Generator, Portal State Machine & Live Browser Launcher |
-| `flutter_frontend/` | **Flutter `3.38.4`** (Dart, Material 3, Web/Mobile/Desktop) | Primary responsive UI (`:3002`) with Big Center Mic (`SpeechRecognition`), 11-Language UI (`app_strings.dart`), Multilingual TTS Player, Document Vault, 2,071+ Schemes Explorer, Applications & Full-Screen / Phone-Mode In-App Live Browser |
-| `frontend/` | **Next.js 15**, React 19, TypeScript | Alternate web UI (`:3000` / `:3001`) |
-| `playwright-companion/` | **Node.js**, `playwright-core` | Ephemeral Chromium/Edge automation (`pmkisanRunner.mjs`) with visible typing, animated cursor, 404 search recovery, live JPEG streaming, and scroll/click forwarding |
-| `browser-extension/` | Chrome Extension (Manifest V3) | Optional Chrome extension for localhost-handoff autofill on official portals |
+| `backend/` | **Go `1.27+`**, `chi/v5`, `pgx/v5`, `pgvector-go`, `fpdf` | REST API (`:8080`), Hybrid RAG (BM25 + Vector), Switchable AI (**Groq `openai/gpt-oss-120b`**, Gemini, Ollama, Local Fallback), OCR & Cross-Doc Verifier, PDF Generator, JanSamarth & PM-KISAN Portal Adapters (`backend/internal/portal/`), and Live Browser Telemetry Launcher |
+| `flutter_frontend/` | **Flutter `3.50+`** (Dart, Material 3, Web/Mobile/Desktop) | Primary responsive UI (`:3005`) with Big Center Mic (`SpeechRecognition`), 11-Language UI (`app_strings.dart`), Multilingual TTS Player, Document Vault, 2,071+ Schemes Explorer, JanSamarth Multi-Scheme Co-Pilot, and Streamed Live Browser (`portal_assist_sheet.dart`) |
+| `frontend/` | **Next.js 15**, React 19, TypeScript | Alternate web UI (`:3000`) |
+| `playwright-companion/` | **Node.js**, `playwright-core` | Config-driven multi-scheme browser automation (`universalAgent.mjs`, `formUnderstanding.mjs`, `profileMapper.mjs`, `schemeConfigs.mjs`, `pmkisanRunner.mjs`) supporting official **JanSamarth** (`PMMY / MUDRA`, `PM SVANidhi`, `PMEGP`, `KCC`, `AIF`, `Startup`) and **PM-KISAN** Stage 1 / Stage 2 Sim (`jansamarth-sim.html`, `pmkisan-stage2.html`), live frame streaming, and strict human-barrier halts |
+| `browser-extension/` | Chrome Extension (`0.3.1`, Manifest V3) | Optional Chrome extension for localhost-handoff autofill across `pmkisan.gov.in`, `jansamarth.in`, and local simulators (`mat-select`, `mat-radio-group`, native controls) |
 | `supabase/` | PostgreSQL + `pgvector` SQL migrations | Production schema, HNSW vector index, RLS policies, and portal state machine |
 
 ---
@@ -51,23 +51,27 @@ Millions of eligible Indian citizens miss central and state welfare schemes (suc
 - Flutter `3.38+`
 
 ### Run Commands
-1. **Backend (`http://localhost:8081`)**:
+1. **Backend (`http://127.0.0.1:8080`)**:
    ```powershell
    cd backend
+   $env:CORS_ALLOWED_ORIGINS="http://localhost:3000,http://127.0.0.1:3000,http://localhost:3005,http://127.0.0.1:3005"
    go run ./cmd/api
    ```
    *(Auto-ingests 2,071 schemes into memory store; uses `GROQ_API_KEY` or `GEMINI_API_KEY` from `.env` if set, otherwise runs with local hybrid RAG.)*
 
-2. **Playwright Companion Setup**:
+2. **Playwright Companion Setup & Tests**:
    ```powershell
    cd playwright-companion
    npm install
+   node --test test/pmkisanFlow.test.mjs test/stage2Sim.test.mjs test/universalJanSamarth.test.mjs
    ```
 
-3. **Flutter Web Frontend (`http://localhost:3002`)**:
+3. **Flutter Web Frontend (`http://localhost:3005`)**:
    ```powershell
    cd flutter_frontend
    flutter pub get
-   flutter build web --release --dart-define=API_BASE_URL=http://localhost:8081
+   flutter build web --no-pub --dart-define=API_BASE_URL=http://127.0.0.1:8080
    ```
-   Serve `flutter_frontend/build/web` on port `3002` (or run `flutter run -d chrome --dart-define=API_BASE_URL=http://localhost:8081`).
+   Serve `flutter_frontend/build/web` on port `3005` (or run `flutter run -d chrome --dart-define=API_BASE_URL=http://127.0.0.1:8080`).
+
+See [JANSAMARTH_RECONNAISSANCE.md](./JANSAMARTH_RECONNAISSANCE.md) for live portal reconnaissance findings, supported scheme journeys, and verified multi-scheme accuracy metrics.

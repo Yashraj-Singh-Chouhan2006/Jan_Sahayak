@@ -237,6 +237,18 @@ class ApiClient {
     return PortalSessionPlan.fromJson(data['session_plan'] as Map<String, dynamic>);
   }
 
+  Future<Application> updateApplicationFormData(String appId, Map<String, dynamic> formData) async {
+    final data = await _patch('/api/v1/applications/$appId', {
+      'form_data': formData,
+    }) as Map<String, dynamic>;
+    return Application.fromJson(data['application'] as Map<String, dynamic>);
+  }
+
+  Future<LiveAgentTelemetry> getPortalSessionStatus(String appId) async {
+    final data = await _get('/api/v1/applications/$appId/portal-session/status') as Map<String, dynamic>;
+    return LiveAgentTelemetry.fromJson(data);
+  }
+
   Future<Map<String, dynamic>> launchPortalBrowser(String appId) async {
     final data = await _post('/api/v1/applications/$appId/portal-session/launch', {}) as Map<String, dynamic>;
     return data;
@@ -248,11 +260,15 @@ class ApiClient {
     double deltaY = 0,
     double x = 0,
     double y = 0,
+    String text = '',
+    String key = '',
   }) async {
     await _post('/api/v1/applications/$appId/portal-session/control', {
       'type': type,
       if (type == 'scroll') 'delta_y': deltaY,
       if (type == 'click') ...{'x': x, 'y': y},
+      if (type == 'text') 'text': text,
+      if (type == 'key') 'key': key,
     });
   }
 
@@ -266,12 +282,16 @@ class ApiClient {
     double deltaY = 0,
     double x = 0,
     double y = 0,
+    String text = '',
+    String key = '',
   }) async {
     await _post('/api/v1/applications/$appId/portal-session/control', {
       'type': type,
       'delta_y': deltaY,
       'x': x,
       'y': y,
+      if (text.isNotEmpty) 'text': text,
+      if (key.isNotEmpty) 'key': key,
     });
   }
 

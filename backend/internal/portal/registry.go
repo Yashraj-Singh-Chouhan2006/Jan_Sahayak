@@ -37,6 +37,7 @@ type FieldMappingSpec struct {
 type SchemePortalEntry struct {
 	SchemeID                   string             `json:"scheme_id"`
 	SchemeNameEn               string             `json:"scheme_name_en"`
+	PortalFamily               string             `json:"portal_family,omitempty"`
 	OfficialPortalURL          string             `json:"official_portal_url"`
 	ApplicationURL             string             `json:"application_url"`
 	IntegrationMethod          string             `json:"integration_method"` // official_api | browser_assisted | guided_handoff
@@ -372,12 +373,106 @@ func NewDefaultRegistry() *Registry {
 			TermsSummary:           "Village/Gram Sabha verification workflow; guided handoff only.",
 		},
 	}
+	for k, v := range janSamarthRegistryEntries() {
+		entries[k] = v
+	}
+	for k, v := range additionalLivePortalEntries() {
+		entries[k] = v
+	}
 	return &Registry{entries: entries}
+}
+
+func additionalLivePortalEntries() map[string]SchemePortalEntry {
+	return map[string]SchemePortalEntry{
+		"e-shram": {
+			SchemeID:                   "e-shram",
+			SchemeNameEn:               "e-Shram Unorganised Worker Registration (NDUW)",
+			PortalFamily:               "universal",
+			OfficialPortalURL:          "https://register.eshram.gov.in/#/user/self",
+			ApplicationURL:             "https://register.eshram.gov.in/#/user/self",
+			IntegrationMethod:          MethodBrowserAssisted,
+			RequiredFields:             []string{"mobile_number", "epfo_member", "esic_member"},
+			FieldMappings:              []FieldMappingSpec{},
+			DocumentRequirements:       []string{"aadhaar", "bank_passbook"},
+			AuthenticationRequirements: []string{"CAPTCHA_HUMAN", "AADHAAR_LINKED_MOBILE_OTP", "AADHAAR_EKYC"},
+			HumanInterventionSteps:     []string{"Auto-fills mobile number + EPFO/ESIC status, then stops safely at Captcha & OTP."},
+			SubmissionVerification:     "manual_portal_receipt_entry",
+			IntegrationStatus:          IntegrationStatusStage1Verified,
+			LiveDOMVerified:            true,
+			LastVerifiedAt:             "2026-12-08 (Live register.eshram.gov.in/#/user/self DOM verified)",
+			TermsSummary:               "Live e-Shram worker registration form + manual Captcha/OTP verification.",
+		},
+		"nfsa": {
+			SchemeID:                   "nfsa",
+			SchemeNameEn:               "NFSA Ration Card & Citizen Corner (One Nation One Ration Card)",
+			PortalFamily:               "universal",
+			OfficialPortalURL:          "https://nfsa.gov.in/portal/apply_ration_card",
+			ApplicationURL:             "https://nfsa.gov.in/Public/frmPublicGetMyRCDetails.aspx",
+			IntegrationMethod:          MethodBrowserAssisted,
+			RequiredFields:             []string{"ration_card_number", "state_code"},
+			FieldMappings:              []FieldMappingSpec{},
+			DocumentRequirements:       []string{"aadhaar", "ration_card"},
+			AuthenticationRequirements: []string{"CAPTCHA_HUMAN", "RATION_OR_AADHAAR_OTP"},
+			HumanInterventionSteps:     []string{"Auto-discovers working NFSA URLs if broken links exist, pre-fills Ration Card details, and stops safely at Captcha/OTP."},
+			SubmissionVerification:     "manual_portal_receipt_entry",
+			IntegrationStatus:          IntegrationStatusStage1Verified,
+			LiveDOMVerified:            true,
+			LastVerifiedAt:             "2026-12-08 (Live nfsa.gov.in RC Details & CRF Public Login DOM verified)",
+			TermsSummary:               "Live NFSA Ration Card status / registration workflow with manual Captcha & OTP.",
+		},
+		"pmv": {
+			SchemeID:                   "pmv",
+			SchemeNameEn:               "PM Vishwakarma Artisan Scheme",
+			PortalFamily:               "universal",
+			OfficialPortalURL:          "https://pmvishwakarma.gov.in/",
+			ApplicationURL:             "https://pmvishwakarma.gov.in/Login",
+			IntegrationMethod:          MethodBrowserAssisted,
+			RequiredFields:             []string{"mobile_number", "trade_category"},
+			FieldMappings:              []FieldMappingSpec{},
+			DocumentRequirements:       []string{"aadhaar", "bank_passbook"},
+			AuthenticationRequirements: []string{"CAPTCHA_HUMAN", "MOBILE_OTP", "AADHAAR_BIOMETRIC_OR_EKYC"},
+			HumanInterventionSteps:     []string{"Navigates to Applicant Login, pre-fills mobile number, and pauses safely at Captcha & OTP."},
+			SubmissionVerification:     "manual_portal_receipt_entry",
+			IntegrationStatus:          IntegrationStatusStage1Verified,
+			LiveDOMVerified:            true,
+			LastVerifiedAt:             "2026-12-08 (Live pmvishwakarma.gov.in/Login #MobileNo + #CaptchaValue DOM verified)",
+			TermsSummary:               "Live PM Vishwakarma portal login/application handoff with manual Captcha & OTP.",
+		},
+		"nsp": {
+			SchemeID:                   "nsp",
+			SchemeNameEn:               "National Scholarship Portal (NSP OTR & Application)",
+			PortalFamily:               "universal",
+			OfficialPortalURL:          "https://scholarships.gov.in/",
+			ApplicationURL:             "https://scholarships.gov.in/otrapplication/#/login-page",
+			IntegrationMethod:          MethodBrowserAssisted,
+			RequiredFields:             []string{"otr_id", "applicant_name"},
+			FieldMappings:              []FieldMappingSpec{},
+			DocumentRequirements:       []string{"aadhaar", "income_certificate", "bank_passbook"},
+			AuthenticationRequirements: []string{"AADHAAR_OTR_CONSENT", "CAPTCHA_HUMAN", "MOBILE_OTP"},
+			HumanInterventionSteps:     []string{"Navigates to NSP OTR / Login portal and stops safely at Aadhaar consent checkboxes & Captcha."},
+			SubmissionVerification:     "manual_portal_receipt_entry",
+			IntegrationStatus:          IntegrationStatusStage1Verified,
+			LiveDOMVerified:            true,
+			LastVerifiedAt:             "2026-12-08 (Live scholarships.gov.in/otrapplication/ DOM verified)",
+			TermsSummary:               "Live NSP scholarship portal workflow with manual consent & Captcha.",
+		},
+	}
 }
 
 // Get resolves an explicit portal entry or synthesizes an honest guided_handoff entry for any scheme.
 func (r *Registry) Get(scheme *models.Scheme, slug string) SchemePortalEntry {
 	key := strings.ToLower(strings.TrimSpace(slug))
+	if canonical, ok := janSamarthAliasMap[key]; ok {
+		key = canonical
+	} else if strings.Contains(key, "eshram") || strings.Contains(key, "e-shram") {
+		key = "e-shram"
+	} else if key == "ration-card" || key == "onorc" || key == "one-nation-one-ration-card" || strings.Contains(key, "ration-card") {
+		key = "nfsa"
+	} else if key == "pm-vishwakarma" || key == "vishwakarma" {
+		key = "pmv"
+	} else if key == "national-scholarship" || key == "national-scholarship-portal" || key == "csspostmsossi" {
+		key = "nsp"
+	}
 	if entry, ok := r.entries[key]; ok {
 		return cloneEntry(entry)
 	}

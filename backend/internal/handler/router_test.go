@@ -1605,3 +1605,31 @@ func TestPortalWorkflowStateMachineSecurityAndHonesty(t *testing.T) {
 		t.Fatalf("expected 404 reading deleted citizen, got %d", afterRec.Code)
 	}
 }
+
+func TestAIMonitorStepEndpoint(t *testing.T) {
+	r := setupTestRouter(t, "", true)
+
+	payload := `{
+		"scheme_slug": "pm-yasasvipmsobcebcdnts",
+		"scheme_name": "PM-YASASVI Post-Matric Scholarship",
+		"current_url": "https://www.myscheme.gov.in/",
+		"page_title": "myScheme",
+		"citizen_profile": {"age": 25, "gender": "Female", "is_student": true},
+		"controls": [],
+		"search_boxes": [{"index": 0, "tag": "button", "label": "Enter scheme name to search...", "is_trigger": true}],
+		"clickables": [{"index": 0, "tag": "button", "text": "Find Schemes For You"}]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/portal/ai-monitor", strings.NewReader(payload))
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ai-monitor expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var dec gemini.PortalMonitorDecision
+	if err := json.Unmarshal(rec.Body.Bytes(), &dec); err != nil {
+		t.Fatalf("unmarshal ai-monitor response: %v", err)
+	}
+	if dec.Mode != "SEARCH" || dec.SearchQuery == "" {
+		t.Fatalf("expected SEARCH decision from /portal/ai-monitor, got %+v", dec)
+	}
+}

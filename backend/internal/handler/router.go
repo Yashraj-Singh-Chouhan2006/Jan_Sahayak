@@ -95,10 +95,16 @@ func NewRouter(deps Dependencies) http.Handler {
 		Orchestrator: deps.Orchestrator,
 		AI:           deps.AI,
 	}
-	appH := &ApplicationHandler{Store: deps.Store}
+	reg := portal.NewDefaultRegistry()
+	appH := &ApplicationHandler{Store: deps.Store, Registry: reg}
+	portalAI := deps.AI
+	if deps.SwitchableAI != nil {
+		portalAI = deps.SwitchableAI
+	}
 	portalH := &PortalHandler{
 		Store:    deps.Store,
-		Registry: portal.NewDefaultRegistry(),
+		Registry: reg,
+		AI:       portalAI,
 	}
 	cscH := &CSCHandler{
 		Store:      deps.Store,
@@ -126,9 +132,11 @@ func NewRouter(deps Dependencies) http.Handler {
 		api.Get("/portal-registry", portalH.ListRegistry)
 		api.Get("/portal-registry/{slug}", portalH.GetRegistryEntry)
 		api.Get("/applications/{appId}/portal-session/frame", portalH.GetLiveFrame)
+		api.Get("/applications/{appId}/portal-session/status", portalH.GetSessionStatus)
 		api.Post("/applications/{appId}/portal-session/control", portalH.ControlLiveSession)
 		api.Post("/portal/next-action", portalH.NextPortalAction)
 		api.Post("/portal/agent-step", portalH.AgentBrainStep)
+		api.Post("/portal/ai-monitor", portalH.AIMonitorStep)
 
 		// Authenticated endpoints (OTP/Supabase Bearer JWT; or X-Demo-Role in local DEMO_MODE)
 		api.Group(func(protected chi.Router) {

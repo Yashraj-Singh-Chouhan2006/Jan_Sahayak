@@ -154,6 +154,84 @@ class _ApplicationsScreenState extends State<ApplicationsScreen> {
             ],
           ),
           const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Row(
+                    children: [
+                      Icon(Icons.account_balance_rounded, color: AppTheme.primaryNavy, size: 18),
+                      SizedBox(width: 8),
+                      Text(
+                        'Multi-Portal Adaptive Co-Pilot (JanSamarth, e-Shram, NFSA, PMV, NSP)',
+                        style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    'Select a government scheme to map your verified profile, auto-discover working portal links, fill forms across stages, and stop safely at OTP/CAPTCHA/Submit.',
+                    style: TextStyle(fontSize: 12, color: AppTheme.textSecondary),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final s in const [
+                        ('pm-mudra', 'PMMY MUDRA Loan'),
+                        ('pm-svanidhi', 'PM SVANidhi (Street Vendors)'),
+                        ('pmegp', 'PMEGP Business'),
+                        ('kcc', 'KCC (Kisan Credit Card)'),
+                        ('aif', 'Agri Infrastructure Fund'),
+                        ('startup-india', 'Startup / Stand-Up'),
+                        ('e-shram', 'e-Shram Worker Portal'),
+                        ('nfsa', 'NFSA Ration Card'),
+                        ('pmv', 'PM Vishwakarma'),
+                        ('nsp', 'NSP Scholarship'),
+                        ('pm-kisan', 'PM-KISAN'),
+                      ])
+                        ActionChip(
+                          avatar: const Icon(Icons.bolt_rounded, size: 16, color: AppTheme.saffronAccent),
+                          label: Text(s.$2, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 12.5)),
+                          onPressed: _loading ? null : () async {
+                            final cit = widget.citizen;
+                            if (cit == null) return;
+                            final messenger = ScaffoldMessenger.of(context);
+                            setState(() => _loading = true);
+                            try {
+                              final app = await widget.api.autofillApplication(
+                                citizenId: cit.id,
+                                schemeSlug: s.$1,
+                              );
+                              if (!mounted) return;
+                              await _loadApps();
+                              if (!mounted) return;
+                              await showPortalAssistDialog(
+                                context: this.context,
+                                api: widget.api,
+                                application: app,
+                                onUpdated: _loadApps,
+                              );
+                            } catch (e) {
+                              if (!mounted) return;
+                              messenger.showSnackBar(
+                                SnackBar(content: Text('Could not start ${s.$2}: $e')),
+                              );
+                            } finally {
+                              if (mounted) setState(() => _loading = false);
+                            }
+                          },
+                        ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
           if (_error != null)
             Text(_error!, style: const TextStyle(color: AppTheme.crimsonRisk)),
           if (_loading)

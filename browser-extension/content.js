@@ -111,17 +111,45 @@
 
     // ASP.NET Bootstrap pattern on pmkisan.gov.in/RegistrationFormupdated.aspx:
     // <div class="form-group"><label>Enter Mobile No : </label><input ...></div>
-    const formGroup = el.closest(".form-group, .col-12, td, .field, .row");
+    const formGroup = el.closest(".form-group, .col-12, td, .field, .row, [role='group'], .question-box, fieldset");
     if (formGroup) {
-      const labels = Array.from(formGroup.querySelectorAll("label, .control-label, b, strong"))
-        .filter((lbl) => !lbl.contains(el) && lbl.innerText && lbl.innerText.trim().length < 80);
-      if (labels.length === 1) {
+      const labels = Array.from(formGroup.querySelectorAll("label, mat-label, .control-label, b, strong, legend, h4, p"))
+        .filter((lbl) => !lbl.contains(el) && !el.contains(lbl) && !lbl.closest("mat-radio-group, [role='radiogroup']") && lbl.innerText && lbl.innerText.trim().length > 2 && lbl.innerText.trim().length < 180);
+      if (labels.length >= 1) {
         return labels[0].innerText || labels[0].textContent || "";
+      }
+    }
+    // Walk up Angular Material group containers when label sits above wrapper
+    let cur = el;
+    for (let d = 0; d < 6 && cur; d++) {
+      cur = cur.parentElement;
+      if (!cur) break;
+      if (cur.getAttribute?.("role") === "group") {
+        const directTexts = Array.from(cur.childNodes)
+          .filter((n) => n.nodeType === 1 && !n.contains(el) && !["INPUT", "SELECT", "BUTTON", "MAT-RADIO-GROUP", "MAT-SELECT"].includes(n.tagName))
+          .map((n) => (n.innerText || "").trim())
+          .filter((t) => t.length > 2 && t !== "INR");
+        if (directTexts.length > 0) return directTexts.join(" ");
       }
     }
     const td = el.closest("td");
     if (td && td.previousElementSibling) {
       return td.previousElementSibling.innerText || td.previousElementSibling.textContent || "";
+    }
+    // Angular / Material / JanSamarth question hierarchy fallback
+    const roleGrp = el.closest('[role="group"], [role="region"], mat-radio-group, fieldset');
+    if (roleGrp) {
+      const lblNode = roleGrp.querySelector("h3, h4, h5, p, legend, mat-label");
+      if (lblNode && !lblNode.contains(el)) return lblNode.innerText || lblNode.textContent || "";
+    }
+    let curNode = el;
+    for (let d = 0; d < 6 && curNode; d++) {
+      curNode = curNode.parentElement;
+      if (!curNode) break;
+      const prev = curNode.previousElementSibling;
+      if (prev && !prev.querySelector("input, select, mat-select") && prev.innerText && prev.innerText.trim().length < 180) {
+        return prev.innerText;
+      }
     }
     return "";
   }
@@ -149,9 +177,39 @@
   function detectRegistrationStage() {
     const href = window.location.href;
     const isPMKisanHost = /pmkisan\.gov\.in/i.test(href);
+    const isJanSamarthHost = /jansamarth\.in/i.test(href);
+    const isJanSamarthSim = /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/jansamarth-sim/i.test(href);
     const isLocalSimulation =
-      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/pmkisan-stage2-sim/i.test(href) &&
-      Boolean(document.getElementById("stage2FormContainer") || document.getElementById("acknowledgementBox"));
+      /^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/(pmkisan-stage2-sim|jansamarth-sim)/i.test(href) &&
+      Boolean(document.getElementById("stage2FormContainer") || document.getElementById("acknowledgementBox") || document.getElementById("janSamarthSimRoot"));
+
+    if (isJanSamarthHost || isJanSamarthSim) {
+      if (/\/login\b|\/register\b/i.test(href)) {
+        return {
+          is_pmkisan: false,
+          is_jansamarth: isJanSamarthHost,
+          is_local_simulation: isJanSamarthSim,
+          is_registration_page: true,
+          session_expired: false,
+          stage: "auth_gate",
+          stage_label: "JanSamarth Login / OTP / Captcha Gate (Manual Only)",
+          has_webforms: false,
+        };
+      }
+      return {
+        is_pmkisan: false,
+        is_jansamarth: isJanSamarthHost,
+        is_local_simulation: isJanSamarthSim,
+        is_registration_page: true,
+        session_expired: false,
+        stage: "eligibility_assessment",
+        stage_label: isJanSamarthSim
+          ? "LOCAL SIMULATION — JanSamarth Adaptive Multi-Scheme Form"
+          : "JanSamarth Official Multi-Scheme Portal",
+        has_webforms: false,
+      };
+    }
+
     const isRegistrationUrl =
       /RegistrationFormupdated\.aspx|RegistrationForm\.aspx|RegistrationFormNew\.aspx/i.test(href) ||
       isLocalSimulation ||
@@ -237,9 +295,9 @@
       }
     }
 
-    // 2. Fallback to exact/substring accessible label matching on visible controls
+    // 2. Fallback to exact/substring accessible label matching on visible controls (including custom Angular mat-select/mat-radio-group)
     const hints = (field.portal_label_hints || []).map(normalizeText).filter(Boolean);
-    const controls = Array.from(document.querySelectorAll("input, select, textarea")).filter(
+    const controls = Array.from(document.querySelectorAll("input, select, textarea, mat-select, [role='combobox'], mat-radio-group, [role='radiogroup']")).filter(
       (el) => isVisible(el) && el.type !== "submit" && el.type !== "button"
     );
 
@@ -286,12 +344,15 @@
       const group = document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`);
       return Array.from(group).some((r) => r.checked && r.dataset.jsUserEdited === "true");
     }
+    if (el.tagName === "MAT-SELECT" || el.tagName === "MAT-RADIO-GROUP" || el.getAttribute("role") === "combobox" || el.getAttribute("role") === "radiogroup") {
+      return el.dataset.jsUserEdited === "true";
+    }
     if (el.dataset.jsUserEdited === "true") {
       if (el.tagName === "SELECT") return el.value !== "" && el.value !== "0";
-      return el.value.trim() !== "";
+      return (el.value || "").trim() !== "";
     }
     // Also protect non-empty manual text/date/number pre-entered before attachment
-    if (el.tagName !== "SELECT" && el.type !== "checkbox" && el.value.trim() !== "" && el.dataset.jsFilledValue === undefined) {
+    if (el.tagName !== "SELECT" && el.type !== "checkbox" && (el.value || "").trim() !== "" && el.dataset.jsFilledValue === undefined) {
       return true;
     }
     return false;
@@ -325,6 +386,45 @@
       el.dispatchEvent(new Event("blur", { bubbles: true }));
       delete el.dataset.jsApplying;
       return { ok: true, selectedText: (opt.textContent || "").trim(), selectedValue: opt.value };
+    }
+
+    if (el.tagName === "MAT-SELECT" || el.getAttribute("role") === "combobox") {
+      el.click();
+      const opts = Array.from(document.querySelectorAll(".cdk-overlay-pane mat-option, [role='listbox'] [role='option']"));
+      const want = normalizeText(strVal);
+      const match = opts.find((o) => normalizeText(o.textContent).includes(want));
+      if (!match) {
+        document.body.click();
+        return { ok: false, reason: `Custom dropdown option "${strVal}" not found` };
+      }
+      el.dataset.jsApplying = "true";
+      match.click();
+      el.dataset.jsFilledValue = (match.textContent || "").trim();
+      delete el.dataset.jsUserEdited;
+      delete el.dataset.jsApplying;
+      return { ok: true, selectedText: (match.textContent || "").trim() };
+    }
+
+    if (el.tagName === "MAT-RADIO-GROUP" || el.getAttribute("role") === "radiogroup") {
+      const want = normalizeText(strVal);
+      const radios = Array.from(el.querySelectorAll("mat-radio-button, [role='radio'], input[type='radio']"));
+      const match = radios.find((r) => {
+        const lbl = r.tagName === "INPUT" ? `${r.value} ${getAccessibleLabelText(r)}` : (r.innerText || r.textContent);
+        return normalizeText(lbl).includes(want);
+      });
+      if (!match) return { ok: false, reason: `Radio group option "${strVal}" not found` };
+      if (match.tagName === "INPUT") {
+        const group = document.querySelectorAll(`input[type="radio"][name="${CSS.escape(match.name)}"]`);
+        match.dataset.jsApplying = "true";
+        match.checked = true;
+        match.dataset.jsFilledValue = match.value;
+        for (const sib of group) delete sib.dataset.jsUserEdited;
+        match.dispatchEvent(new Event("change", { bubbles: true }));
+        delete match.dataset.jsApplying;
+        return { ok: true, selectedText: match.value };
+      }
+      match.click();
+      return { ok: true, selectedText: (match.innerText || "").trim() };
     }
 
     if (el.type === "radio") {

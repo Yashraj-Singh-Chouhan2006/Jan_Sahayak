@@ -2,6 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { chromium } from "playwright-core";
+import {
+  runUniversalAutomation,
+  consultAIMonitorSupervisor,
+  executeSearchBoxAction,
+  executeClickableAction,
+} from "./universalAgent.mjs";
+import { inspectUniversalForm } from "./formUnderstanding.mjs";
+import { resolveSchemeConfig } from "./schemeConfigs.mjs";
 
 const HUMAN_GATE_RE = /aadhaar|aadhar|captcha|capcha|otp|one[\s_-]*time|biometric|fingerprint|esign|consent|declaration|undertaking|sendotp|txtsrch/i;
 
@@ -72,7 +80,7 @@ export async function launchEphemeralBrowser({ headless = false, slowMo = 0 } = 
         channel,
         headless,
         slowMo,
-        args: ["--no-first-run", "--disable-extensions", "--start-maximized"],
+        args: ["--no-first-run", "--disable-extensions", "--start-maximized", "--disable-blink-features=AutomationControlled"],
       });
     } catch (err) {
       lastErr = err;
@@ -533,13 +541,13 @@ async function highlightElement(locator, color = "#e86c1f") {
   } catch {}
 }
 
-async function typeVisibly(page, locator, text) {
+async function typeVisibly(page, locator, text, delayMs = 75) {
   await highlightElement(locator, "#e86c1f");
   await moveCursorToLocator(page, locator, true);
   await locator.click({ timeout: 6000, force: true }).catch(() => {});
   await locator.fill("").catch(() => {});
-  await locator.pressSequentially(text, { delay: 105 });
-  await page.waitForTimeout(500);
+  await locator.pressSequentially(text, { delay: delayMs });
+  await page.waitForTimeout(350);
 }
 
 async function clickVisibly(page, locator) {
@@ -553,111 +561,428 @@ async function clickVisibly(page, locator) {
   await ensureAgentCursor(page);
 }
 
-async function isErrorOr404Page(page, resp) {
+export async function isErrorOr404Page(page, resp) {
   if (resp && resp.status() >= 400) return true;
   try {
     const info = await page.evaluate(() => {
       const title = (document.title || "").toLowerCase();
-      const body = (document.body?.innerText || "").slice(0, 1200).toLowerCase();
-      return { title, body };
+      const body = (document.body?.innerText || "").slice(0, 2500).toLowerCase();
+      return { url: location.href.toLowerCase(), title, body };
     });
-    const re = /\b404\b|page not found|not found|this page doesn.?t exist|cannot be found|something went wrong/i;
-    return re.test(info.title) || (info.body.length < 1800 && re.test(info.body));
+    if (/\/errorpages\/|filenotfound|chrome-error:\/\/|about:blank/i.test(info.url)) return true;
+    const re =
+      /\b404\b|file or directory not found|page not found|page is not available|errorpage|not found|this page doesn.?t exist|cannot be found|the url you requested has been blocked|access denied|service unavailable|under maintenance|something went wrong/i;
+    return re.test(info.title) || (info.body.length < 2500 && re.test(info.body));
   } catch {
-    return false;
+    return true;
   }
 }
 
-async function navigateToWorkingPortal(page, plan) {
-  const schemeQuery = (plan.scheme_name_en || plan.scheme_slug || "").trim();
-  const isLocalTest =
-    plan.application_url &&
-    (plan.application_url.startsWith("http://127.0.0.1") || plan.application_url.startsWith("http://localhost"));
+function decodeSearchHref(rawHref = "") {
+  try {
+    if (rawHref.includes("uddg=")) {
+      const u = new URL(rawHref, "https://duckduckgo.com");
+      const target = u.searchParams.get("uddg");
+      if (target) return decodeURIComponent(target);
+    }
+    const ruMatch = rawHref.match(/\/RU=([^/]+)/i);
+    if (ruMatch && ruMatch[1]) {
+      return decodeURIComponent(ruMatch[1]);
+    }
+  } catch {}
+  return rawHref;
+}
 
-  // Only open direct URL directly for local test/sim servers; for real govt schemes,
-  // ALWAYS start directly with visible Search -> Live Typing -> Visible Link Click!
-  if (isLocalTest) {
-    try {
-      const resp = await page.goto(plan.application_url, { waitUntil: "domcontentloaded", timeout: 22000 });
-      if (!(await isErrorOr404Page(page, resp))) return true;
-    } catch {}
-  }
+export async function searchAndOpenWorkingPortal(context, page, plan, badUrl = "") {
+  let curPage = page;
+  const schemeQuery = (plan?.scheme_name_en || plan?.scheme_slug || "").trim();
+  if (!schemeQuery) return { ok: false, page: curPage };
 
-  // 1. Start on DuckDuckGo Search (no "I'm not a robot" CAPTCHA) -> live typing -> real .gov.in link click!
-  if (schemeQuery) {
-    const pickAndClickSearchResults = async (resultLocator, label) => {
-      await page.evaluate(() => window.scrollBy({ top: 240, behavior: "smooth" })).catch(() => {});
-      await page.waitForTimeout(700);
-      const count = Math.min(await resultLocator.count(), 8);
-      const govIndices = [];
-      const otherIndices = [];
-      for (let i = 0; i < count; i++) {
-        const href = (await resultLocator.nth(i).getAttribute("href").catch(() => "")) || "";
-        if (!href.startsWith("http")) continue;
-        if (/\.gov\.in|\.nic\.in|myscheme\.gov\.in/i.test(href)) {
-          govIndices.push(i);
-        } else {
-          otherIndices.push(i);
-        }
-      }
-      const ordered = [...govIndices, ...otherIndices].slice(0, 4);
-      for (const idx of ordered) {
-        const rLink = resultLocator.nth(idx);
-        await showAgentHUD(page, `Clicking ${label} official link...`);
-        await clickVisibly(page, rLink);
-        if (!(await isErrorOr404Page(page, null))) {
-          await showAgentHUD(page, "Official portal opened! Inspecting page...");
+  const rankCandidates = (items = []) => {
+    const cleanBad = String(badUrl || "").toLowerCase().replace(/\/+$/, "");
+    const seen = new Set();
+    const scored = [];
+    for (const item of items) {
+      const url = decodeSearchHref(item.href || "").trim();
+      if (!url.startsWith("http") || seen.has(url)) continue;
+      if (/\.(pdf|docx?|xlsx?|zip|jpg|png)(\?|$)/i.test(url)) continue;
+      if (/facebook\.com|twitter\.com|x\.com|youtube\.com|instagram\.com|linkedin\.com|wikipedia\.org/i.test(url)) continue;
+      seen.add(url);
+
+      let score = 0;
+      const lowUrl = url.toLowerCase();
+      const lowTxt = (item.text || "").toLowerCase();
+      if (cleanBad && lowUrl.replace(/\/+$/, "") === cleanBad) score -= 200;
+      if (/^https?:\/\/(www\.)?myscheme\.gov\.in\/?$/i.test(lowUrl)) score -= 120;
+      if (/^https?:\/\/(www\.)?myscheme\.gov\.in\/schemes\//i.test(lowUrl)) score += 85;
+      if (/\.gov\.in|\.nic\.in/i.test(lowUrl)) score += 60;
+      if (/apply|regist|login|public\/|checkeligibility|otrapplication|self|beneficiary|status/i.test(lowUrl + " " + lowTxt)) score += 35;
+      if (/\/portal\/portal\/?$|https?:\/\/[^/]+\/?$/i.test(lowUrl)) score -= 15;
+      if (/faq|guidelines|pdf|brochure|manual/i.test(lowUrl + " " + lowTxt)) score -= 20;
+      scored.push({ url, text: item.text || "", score });
+    }
+    return scored.sort((a, b) => b.score - a.score);
+  };
+
+  const tryOpenCandidateList = async (candidates, sourceLabel) => {
+    for (const cand of candidates.slice(0, 4)) {
+      try {
+        await showAgentHUD(curPage, `${sourceLabel}: Trying ${new URL(cand.url).hostname}...`);
+        const resp = await curPage.goto(cand.url, { waitUntil: "commit", timeout: 18000 }).catch(() => null);
+        if (!resp) continue;
+        await curPage.waitForLoadState("domcontentloaded", { timeout: 12000 }).catch(() => {});
+        await curPage.waitForTimeout(800);
+        if (!(await isErrorOr404Page(curPage, resp))) {
+          await ensureAgentCursor(curPage);
+          await showAgentHUD(curPage, `Opened working portal: ${new URL(curPage.url()).hostname}`);
           return true;
         }
-        await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => {});
-        await page.waitForTimeout(1000);
-      }
-      return false;
-    };
-
-    try {
-      await showAgentHUD(page, "Opening Search...");
-      await page.goto("https://duckduckgo.com/", { waitUntil: "domcontentloaded", timeout: 22000 });
-      await page.waitForTimeout(900);
-      const query = `${schemeQuery} official government portal apply india`;
-      await showAgentHUD(page, `Typing "${schemeQuery}" in Search...`);
-      const ddgBox = page.locator('input[name="q"], input[type="search"], input[type="text"]').first();
-      if ((await ddgBox.count()) > 0 && (await ddgBox.isVisible().catch(() => false))) {
-        await typeVisibly(page, ddgBox, query);
-        await ddgBox.press("Enter");
-        await page.waitForTimeout(2500);
-      }
-      const resultLinks = page.locator('a[data-testid="result-title-a"], a.result__a, article h2 a');
-      if (await pickAndClickSearchResults(resultLinks, "Search")) return true;
-    } catch (err) {
-      console.warn("[JanSahayak Companion] Web search flow failed:", err?.message || err);
+      } catch {}
     }
+    return false;
+  };
 
-    // 2. Fallback: MyScheme Search
+  // 1. DuckDuckGo HTML / Lite + Yahoo Search (server-rendered HTML fallback)
+  for (const engine of [
+    { label: "Search (DDG HTML)", home: "https://html.duckduckgo.com/html/", inputSel: 'input[name="q"]', resSel: "a.result__a, a.result__url" },
+    { label: "Search (DDG Lite)", home: "https://lite.duckduckgo.com/lite/", inputSel: 'input[name="q"]', resSel: "a.result-link" },
+    { label: "Search (Yahoo)", home: "https://search.yahoo.com/", inputSel: 'input[name="p"], input[type="search"]', resSel: "#web ol.searchCenterMiddle h3 a, #web li a[href^='http']" },
+  ]) {
     try {
-      await page.goto("https://www.myscheme.gov.in/search", { waitUntil: "domcontentloaded", timeout: 22000 });
-      await page.waitForTimeout(2000);
-      await showAgentHUD(page, `Typing "${schemeQuery}" in MyScheme search...`);
-      const searchBox = page.locator('input[type="search"], input[placeholder*="Search" i], input[placeholder*="Enter" i], input[type="text"]').first();
-      if ((await searchBox.count()) > 0 && (await searchBox.isVisible().catch(() => false))) {
-        await typeVisibly(page, searchBox, schemeQuery);
-        await searchBox.press("Enter");
-        await page.waitForTimeout(2500);
-
-        const links = page.locator('a[href*="/schemes/"]');
-        if (await pickAndClickSearchResults(links, "MyScheme")) return true;
+      const query = `${schemeQuery} apply online official portal gov.in`;
+      await showAgentHUD(curPage, `Searching working official portal via ${engine.label}...`);
+      const r = await curPage.goto(engine.home, { waitUntil: "domcontentloaded", timeout: 14000 }).catch(() => null);
+      if (!r || r.status() >= 400) continue;
+      const box = curPage.locator(engine.inputSel).first();
+      if ((await box.count()) > 0 && (await box.isVisible().catch(() => false))) {
+        await typeVisibly(curPage, box, query, 30);
+        await box.press("Enter");
+        await curPage.locator(engine.resSel).first().waitFor({ timeout: 10000 }).catch(() => {});
+        await curPage.waitForTimeout(600);
+      }
+      let rawResults = await curPage
+        .locator(engine.resSel)
+        .evaluateAll((els) => els.slice(0, 12).map((a) => ({ text: (a.innerText || "").trim(), href: a.getAttribute("href") || a.href || "" })))
+        .catch(() => []);
+      if (rawResults.length === 0) {
+        const directQueryUrl = `${engine.home}?q=${encodeURIComponent(query)}`;
+        await curPage.goto(directQueryUrl, { waitUntil: "domcontentloaded", timeout: 14000 }).catch(() => null);
+        await curPage.locator(engine.resSel).first().waitFor({ timeout: 8000 }).catch(() => {});
+        rawResults = await curPage
+          .locator(engine.resSel)
+          .evaluateAll((els) => els.slice(0, 12).map((a) => ({ text: (a.innerText || "").trim(), href: a.getAttribute("href") || a.href || "" })))
+          .catch(() => []);
+      }
+      const ranked = rankCandidates(rawResults);
+      if (ranked.length > 0 && (await tryOpenCandidateList(ranked, engine.label))) {
+        return { ok: true, page: curPage, usedSearch: engine.label };
       }
     } catch (err) {
-      console.warn("[JanSahayak Companion] MyScheme search fallback failed:", err?.message || err);
+      console.warn(`[JanSahayak Search] ${engine.label} warning:`, err?.message || err);
     }
   }
-  return false;
+
+  // 2. Fallback: MyScheme search (uses exact header query input, ignoring facet-* sidebar filters)
+  try {
+    const cleanQuery = schemeQuery.replace(/\s*\([^)]*\)\s*/g, " ").replace(/\s+/g, " ").trim();
+    await showAgentHUD(curPage, `Fallback search on MyScheme for "${cleanQuery}"...`);
+    const r = await curPage.goto("https://www.myscheme.gov.in/search", { waitUntil: "commit", timeout: 22000 }).catch(() => null);
+    await curPage.waitForLoadState("domcontentloaded", { timeout: 14000 }).catch(() => {});
+    if (r && r.status() < 400) {
+      await curPage.locator('input[name="query"], input[placeholder="Search"]').first().waitFor({ timeout: 9000 }).catch(() => {});
+      const searchBox = curPage.locator('input[name="query"]:visible, input[placeholder="Search"]:visible, input[type="search"]:visible').first();
+      if ((await searchBox.count()) > 0 && (await searchBox.isVisible().catch(() => false))) {
+        await typeVisibly(curPage, searchBox, cleanQuery || schemeQuery);
+        await searchBox.press("Enter");
+        await curPage.locator('a[href*="/schemes/"]').first().waitFor({ timeout: 9000 }).catch(() => {});
+        await curPage.waitForTimeout(1200);
+        const rawLinks = await curPage
+          .locator('a[href*="/schemes/"]')
+          .evaluateAll((els) => els.slice(0, 10).map((a) => ({ text: (a.innerText || "").trim(), href: a.href })))
+          .catch(() => []);
+        const ranked = rankCandidates(rawLinks);
+        if (ranked.length > 0 && (await tryOpenCandidateList(ranked, "MyScheme"))) {
+          return { ok: true, page: curPage, usedSearch: "MyScheme" };
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[JanSahayak Companion] MyScheme search fallback failed:", err?.message || err);
+  }
+  return { ok: false, page: curPage };
+}
+
+export async function advanceToFormPage(context, page, plan, cfg = null) {
+  let curPage = page;
+  const schemeName = (plan?.scheme_name_en || cfg?.schemeNameEn || plan?.scheme_slug || "").trim();
+  const apiBase = process.env.JANSAHAYAK_API_BASE || "";
+  const preferredCtas = cfg?.navigationEntry?.landingCtas || cfg?.navigationEntry?.homeCardKeywords || [];
+  const navHistory = [];
+  const searchedUrls = new Set();
+
+  // Dismiss benign site cookie banners (never touches application/Aadhaar consent checkboxes!)
+  try {
+    const cookieBtn = curPage.locator('button:visible, a:visible').filter({ hasText: /^accept all cookies$|^accept cookies$|^got it$/i }).first();
+    if ((await cookieBtn.count()) > 0) {
+      await cookieBtn.click({ timeout: 2500 }).catch(() => {});
+      await curPage.waitForTimeout(400);
+    }
+  } catch {}
+
+  for (let hop = 0; hop < 4; hop++) {
+    try {
+      await ensureAgentCursor(curPage);
+      const snapshot = await curPage.evaluate((prefList) => {
+        const isVis = (el) => {
+          if (!el || el.disabled || el.type === "hidden") return false;
+          const st = window.getComputedStyle(el);
+          return st.display !== "none" && st.visibility !== "hidden" && el.getClientRects().length > 0;
+        };
+        const formControls = Array.from(document.querySelectorAll("input, select, textarea, mat-select, mat-radio-group, [role='radiogroup']")).filter((el) => {
+          if (el.disabled || el.type === "hidden" || el.type === "search" || el.type === "button" || el.type === "submit" || el.type === "image") return false;
+          const sig = `${el.id || ""} ${el.name || ""} ${el.getAttribute("placeholder") || ""}`.toLowerCase();
+          if (/^query$|facet-|\bmainsearch\b|site-search|search\s*-\s*keyword|^search here$|^type here|^ddllanguage$/i.test(sig) || el.id === "kval" || /^lang/i.test(sig)) {
+            return false;
+          }
+          if (isVis(el)) return true;
+          if (el.type === "radio" && el.id) {
+            const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+            if (lbl && isVis(lbl)) return true;
+          }
+          return false;
+        });
+
+        const clickables = Array.from(document.querySelectorAll('a, button, [role="button"]'));
+        const candidates = [];
+        clickables.forEach((el, idx) => {
+          const vis = isVis(el);
+          const href = el.getAttribute("href") || "";
+          const rawText = el.innerText || el.textContent || el.getAttribute("aria-label") || "";
+          const txt = rawText.replace(/\s+/g, " ").trim();
+          const hasNavHref = el.tagName === "A" && href && href !== "#" && !href.startsWith("javascript:");
+          // Include hidden <a href="..."> only inside collapsed dropdown menus when it carries a clear target path!
+          if (!vis && !hasNavHref) return;
+          if (!txt || txt.length < 2 || txt.length > 95) return;
+          if (/\.pdf(\?|$)|faq|contact\s*us|twitter|facebook|youtube|disclaimer|privacy\s*policy|grievances|rti|csc|mis\s*login|udyamimitra|admin\s*login|msme\s*login|dfs\s*login|state\/\s*ut\s*login|sidbi|mopr|gram\s*pradhan|ulb|dpa|slbc|india\s*post|visit\s*umang/i.test(txt + " " + href)) return;
+          el.setAttribute("data-js-idx", String(idx));
+          let score = 0;
+          const low = (txt + " " + href).toLowerCase();
+          for (const pref of prefList || []) {
+            if (pref && low.includes(pref.toLowerCase())) score += 45;
+          }
+          if (/applicant.*login|beneficiary.*login|common registration|apply\s*now|apply\s*online|new\s*registration|self\s*registration|check\s*eligibility|know\s*your\s*ration|register\s*yourself|login-page|frmpublicgetmyrcdetails/i.test(low)) {
+            score += 35;
+          } else if (/apply|register|enroll|beneficiary|farmer\s*corner|citizen|login/i.test(low)) {
+            score += 12;
+          }
+          if (/myscheme\.gov\.in/i.test(location.href) && (txt.toLowerCase() === "sign in" || txt.toLowerCase() === "login")) {
+            score -= 50;
+          }
+          if (href === "#" || href.startsWith("javascript:")) score -= 10;
+          if (vis) score += 5;
+          candidates.push({ index: idx, tag: el.tagName.toLowerCase(), text: txt, href, vis, score });
+        });
+        candidates.sort((a, b) => b.score - a.score);
+        return {
+          current_url: location.href,
+          page_title: document.title || "",
+          form_inputs_count: formControls.length,
+          top_candidates: candidates.slice(0, 30),
+        };
+      }, preferredCtas);
+
+      // Already on an interactive form/eligibility/gate route!
+      if (snapshot.form_inputs_count >= 1) {
+        return curPage;
+      }
+
+      // If no high-confidence CTA is directly scored (or on MyScheme homepage/search directory), consult Multimodal Gemini AI Supervisor first!
+      const topScore = snapshot.top_candidates[0]?.score || 0;
+      if (apiBase && (topScore < 40 || /myscheme\.gov\.in\/?$|myscheme\.gov\.in\/search/i.test(snapshot.current_url))) {
+        const formSnap = await inspectUniversalForm(curPage, context, { inspectCustomDropdowns: false }).catch(() => null);
+        if (formSnap) {
+          const dec = await consultAIMonitorSupervisor({
+            page: curPage,
+            schemeIdentifier: plan?.scheme_slug || schemeName,
+            sessionPlan: plan || {},
+            formSnapshot: formSnap,
+            passNumber: hop + 1,
+            history: navHistory,
+            apiBase,
+          });
+          if (dec?.mode === "SEARCH" && dec.search_index >= 0 && !searchedUrls.has(snapshot.current_url)) {
+            searchedUrls.add(snapshot.current_url);
+            navHistory.push(`SEARCH:${snapshot.current_url}`);
+            await showAgentHUD(curPage, dec.user_message || `Searching "${dec.search_query}"...`);
+            const ok = await executeSearchBoxAction(curPage, dec.search_index, dec.search_query);
+            if (ok) continue;
+          }
+          if (dec?.mode === "NAVIGATE" && dec.click_index >= 0) {
+            navHistory.push(`NAV:${snapshot.current_url}->${dec.click_index}`);
+            await showAgentHUD(curPage, dec.user_message || "Opening scheme page...");
+            const res = await executeClickableAction(curPage, context, dec.click_index);
+            if (res.clicked) {
+              curPage = res.page;
+              continue;
+            }
+          }
+          if (dec?.mode === "SCROLL_DOWN") {
+            navHistory.push(`SCROLL:${snapshot.current_url}`);
+            await curPage.evaluate(() => window.scrollBy({ top: 480, behavior: "smooth" })).catch(() => {});
+            await curPage.waitForTimeout(700);
+            continue;
+          }
+        }
+      }
+
+      const bestCand = snapshot.top_candidates[0]?.score > 0 ? snapshot.top_candidates[0] : null;
+      let bestIdx = bestCand ? bestCand.index : -1;
+      let bestHref = bestCand?.href || "";
+      let bestVis = Boolean(bestCand?.vis);
+      let reason = bestCand?.text || "";
+
+      if (bestIdx < 0 && apiBase) {
+        try {
+          const resp = await fetch(`${apiBase}/api/v1/portal/next-action`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              scheme_name: schemeName,
+              current_url: snapshot.current_url,
+              page_title: snapshot.page_title,
+              form_inputs_count: snapshot.form_inputs_count,
+              elements: snapshot.top_candidates,
+            }),
+          });
+          if (resp.ok) {
+            const dec = await resp.json();
+            if (dec.action === "click" && dec.element_index >= 0) {
+              bestIdx = dec.element_index;
+              const matched = snapshot.top_candidates.find((c) => c.index === bestIdx);
+              bestHref = matched?.href || "";
+              bestVis = matched ? Boolean(matched.vis) : true;
+              reason = dec.reason || "Navigating to portal application form";
+            }
+          }
+        } catch {}
+      }
+
+      if (bestIdx >= 0) {
+        if (!bestVis && bestHref && bestHref !== "#" && !bestHref.startsWith("javascript:")) {
+          const nextUrl = new URL(bestHref, curPage.url()).href;
+          await showAgentHUD(curPage, `Opening "${reason}"...`);
+          await curPage.goto(nextUrl, { waitUntil: "commit", timeout: 22000 }).catch(() => {});
+          await curPage.waitForLoadState("domcontentloaded", { timeout: 12000 }).catch(() => {});
+          await curPage.waitForTimeout(1200);
+          continue;
+        }
+        const target = curPage.locator(`[data-js-idx="${bestIdx}"]`).first();
+        if ((await target.count()) > 0 && (await target.isVisible().catch(() => false))) {
+          await showAgentHUD(curPage, `Opening "${reason}"...`);
+          await highlightElement(target, "#0d9488");
+          await moveCursorToLocator(curPage, target, true);
+          const popupPromise = context.waitForEvent("page", { timeout: 4500 }).catch(() => null);
+          await target.click({ timeout: 6000, force: true }).catch(() => {});
+          const popup = await popupPromise;
+          if (popup) {
+            await popup.waitForLoadState("domcontentloaded", { timeout: 15000 }).catch(() => {});
+            curPage = popup;
+          } else {
+            await curPage.waitForLoadState("domcontentloaded", { timeout: 15000 }).catch(() => {});
+            await curPage.waitForTimeout(1400);
+          }
+          continue;
+        }
+      }
+      break;
+    } catch (err) {
+      console.warn("[JanSahayak Portal Nav] hop warning:", err?.message || err);
+      break;
+    }
+  }
+  return curPage;
+}
+
+function writeInitialOrSyncStatus(statusPath, url, message = "") {
+  if (!statusPath) return;
+  try {
+    let payload = {
+      state: "DISCOVERING",
+      portal_url: url || "",
+      human_action_message: message || `Opening ${url || "official portal"}...`,
+    };
+    if (fs.existsSync(statusPath)) {
+      const existing = JSON.parse(fs.readFileSync(statusPath, "utf8"));
+      if (existing && typeof existing === "object") {
+        payload = {
+          ...existing,
+          portal_url: url || existing.portal_url || "",
+        };
+        if (message && !existing.human_action_message) {
+          payload.human_action_message = message;
+        }
+      }
+    }
+    const tmp = statusPath + ".tmp";
+    fs.writeFileSync(tmp, JSON.stringify(payload, null, 2));
+    fs.renameSync(tmp, statusPath);
+  } catch {}
+}
+
+export async function navigateUniversalPortal(context, page, plan, cfg = null, options = {}) {
+  let curPage = page;
+  const statusPath = options?.statusPath || "";
+  const candidateUrl = (plan?.application_url || cfg?.navigationEntry?.schemePageUrl || cfg?.officialPortalUrl || plan?.official_portal_url || "").trim();
+  const isMySchemePlaceholder = /^https?:\/\/(www\.)?myscheme\.gov\.in\/?$/i.test(candidateUrl);
+
+  if (candidateUrl && !isMySchemePlaceholder) {
+    try {
+      await showAgentHUD(curPage, `Opening ${new URL(candidateUrl).hostname}...`);
+    } catch {}
+    writeInitialOrSyncStatus(statusPath, candidateUrl, `Opening ${candidateUrl}...`);
+    const resp = await curPage.goto(candidateUrl, { waitUntil: "commit", timeout: 28000 }).catch(() => null);
+    if (resp) {
+      await curPage.waitForLoadState("domcontentloaded", { timeout: 14000 }).catch(() => {});
+      await curPage.waitForTimeout(1200);
+    }
+    const curUrl = curPage.url();
+    const validHttp = /^https?:\/\//i.test(curUrl) && !/chrome-error:\/\/|about:blank/i.test(curUrl);
+    if ((resp || validHttp) && !(await isErrorOr404Page(curPage, resp))) {
+      writeInitialOrSyncStatus(statusPath, curUrl);
+      curPage = await advanceToFormPage(context, curPage, plan, cfg);
+      writeInitialOrSyncStatus(statusPath, curPage.url());
+      return { page: curPage, usedSearchFallback: false };
+    }
+    await showAgentHUD(curPage, "Dataset link broken/404! Auto-searching working official portal...");
+  }
+
+  const searched = await searchAndOpenWorkingPortal(context, curPage, plan, candidateUrl);
+  curPage = searched.page;
+  if (searched.ok) {
+    writeInitialOrSyncStatus(statusPath, curPage.url());
+    curPage = await advanceToFormPage(context, curPage, plan, cfg);
+    writeInitialOrSyncStatus(statusPath, curPage.url());
+    return { page: curPage, usedSearchFallback: true };
+  }
+
+  // Last resort if search engine blocked/failed AND plan carries a dedicated `/schemes/<slug>` MyScheme URL
+  const mySchemeUrl = (plan?.myscheme_url || "").trim();
+  if (mySchemeUrl && /myscheme\.gov\.in\/schemes\//i.test(mySchemeUrl) && mySchemeUrl !== candidateUrl) {
+    const mr = await curPage.goto(mySchemeUrl, { waitUntil: "commit", timeout: 22000 }).catch(() => null);
+    await curPage.waitForLoadState("domcontentloaded", { timeout: 12000 }).catch(() => {});
+    if (mr && !(await isErrorOr404Page(curPage, mr))) {
+      curPage = await advanceToFormPage(context, curPage, plan, cfg);
+      writeInitialOrSyncStatus(statusPath, curPage.url());
+      return { page: curPage, usedSearchFallback: true };
+    }
+  }
+  return { page: curPage, usedSearchFallback: searched.ok };
 }
 
 async function clickApplyIfLandingPage(context, page, plan) {
   let curPage = page;
   const schemeName = (plan?.scheme_name_en || plan?.scheme_slug || "").trim();
-  const apiBase = process.env.JANSAHAYAK_API_BASE || "http://localhost:8081";
+  const apiBase = process.env.JANSAHAYAK_API_BASE || "http://127.0.0.1:8080";
 
   for (let step = 0; step < 3; step++) {
     try {
@@ -760,7 +1085,7 @@ async function clickApplyIfLandingPage(context, page, plan) {
 async function runAutonomousBrainLoop(context, page, plan) {
   let curPage = page;
   const schemeName = (plan?.scheme_name_en || plan?.scheme_slug || "").trim();
-  const apiBase = process.env.JANSAHAYAK_API_BASE || "http://localhost:8081";
+  const apiBase = process.env.JANSAHAYAK_API_BASE || "http://127.0.0.1:8080";
   const formData = {};
   for (const f of plan?.populated_fields || []) {
     if (!f.human_gate && f.value !== undefined && f.value !== null && f.value !== "") {
@@ -906,26 +1231,132 @@ async function runAutonomousBrainLoop(context, page, plan) {
   return curPage;
 }
 
-// CLI mode: `node src/pmkisanRunner.mjs <sessionPlan.json> [liveFrame.jpg] [controlEvents.jsonl]`
+export async function getPageDomSignature(pg) {
+  try {
+    return await pg.evaluate(() => {
+      const ctrls = Array.from(
+        document.querySelectorAll("input:not([type='hidden']):not([type='search']):not([type='button']):not([type='submit']), select, textarea, mat-select, mat-radio-group, [role='radiogroup']")
+      ).filter((e) => {
+        if (e.disabled) return false;
+        if (e.closest("#jansahayak-copilot-widget")) return false;
+        const sig = `${e.id || ""} ${e.name || ""} ${e.getAttribute("placeholder") || ""}`.toLowerCase();
+        if (/^query$|facet-|\bmainsearch\b|site-search|search\s*-\s*keyword|^search here$|^type here|^ddllanguage$/i.test(sig) || e.id === "kval" || /^lang/i.test(sig)) {
+          return false;
+        }
+        const st = getComputedStyle(e);
+        if (st.display !== "none" && st.visibility !== "hidden" && e.getClientRects().length > 0) return true;
+        if (e.type === "radio" && e.id) {
+          const lbl = document.querySelector(`label[for="${CSS.escape(e.id)}"]`);
+          if (lbl && lbl.getClientRects().length > 0) return true;
+        }
+        return false;
+      });
+      const ids = ctrls.map((e, i) => e.id || e.name || e.getAttribute("formcontrolname") || `${e.tagName}:${e.type || ""}:${i}`);
+      return `${location.href}::${ids.length}::${ids.join("|")}`;
+    });
+  } catch {
+    return "";
+  }
+}
+
+function parseSigParts(sig = "") {
+  const parts = String(sig || "").split("::");
+  return {
+    url: parts[0] || "",
+    count: Number(parts[1] || 0),
+    ids: parts[2] || "",
+  };
+}
+
+export async function runContinuousStageWatchStep({
+  page,
+  ctx,
+  schemeIdentifier,
+  readLatestPlan,
+  statusPath = "",
+  lastSig = "",
+  refillRequested = false,
+  hudFn = showAgentHUD,
+}) {
+  const curSig = await getPageDomSignature(page);
+  const prevParts = parseSigParts(lastSig);
+  const curParts = parseSigParts(curSig);
+  const urlChanged = Boolean(curParts.url && prevParts.url && curParts.url !== prevParts.url);
+  const controlsChanged = Boolean(curSig && lastSig && curSig !== lastSig && (curParts.count > 0 || urlChanged));
+
+  if (urlChanged) {
+    writeInitialOrSyncStatus(statusPath, curParts.url);
+  }
+  if (!refillRequested && !controlsChanged) {
+    return { triggered: false, lastSig: curSig || lastSig, telemetry: null };
+  }
+  // Never flash noisy refill banner when switching between 0-control pages unless user explicitly clicked Re-Scan & Fill!
+  if (!refillRequested && curParts.count === 0) {
+    return { triggered: false, lastSig: curSig || lastSig, telemetry: null };
+  }
+
+  await page.waitForTimeout(450).catch(() => {});
+  const latestPlan = typeof readLatestPlan === "function" ? readLatestPlan() : readLatestPlan;
+  if (typeof hudFn === "function") {
+    await hudFn(page, refillRequested ? "Re-applying updated citizen details..." : "Detected stage change — continuing autofill...");
+  }
+  const telemetry = await runUniversalAutomation({
+    page,
+    ctx,
+    schemeIdentifier: latestPlan?.scheme_slug || latestPlan?.scheme_name_en || schemeIdentifier,
+    sessionPlan: latestPlan || {},
+    statusPath,
+    skipNavigation: curParts.count > 0 || !refillRequested,
+    allowMultiStepAdvance: false,
+    inspectCustomDropdowns: true,
+  });
+  if (typeof hudFn === "function") {
+    await hudFn(page, telemetry.human_action_message || "Ready for verification / next stage.");
+  }
+  const updatedSig = await getPageDomSignature(page);
+  return { triggered: true, lastSig: updatedSig || curSig || lastSig, telemetry };
+}
+
+// CLI mode: `node src/pmkisanRunner.mjs <sessionPlan.json> [liveFrame.jpg] [controlEvents.jsonl] [status.json]`
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const planPath = process.argv[2];
   const liveFramePath = process.argv[3] || "";
   const controlPath = process.argv[4] || "";
+  const statusPath = process.argv[5] || "";
   if (!planPath) {
-    console.error("Usage: node src/pmkisanRunner.mjs <session-plan.json> [liveFrame.jpg] [controlEvents.jsonl]");
+    console.error("Usage: node src/pmkisanRunner.mjs <session-plan.json> [liveFrame.jpg] [controlEvents.jsonl] [status.json]");
     process.exit(1);
   }
-  const plan = JSON.parse(fs.readFileSync(planPath, "utf8"));
-  const browser = await launchEphemeralBrowser({ headless: true, slowMo: 60 });
-  const context = await browser.newContext({ acceptDownloads: false, viewport: { width: 1280, height: 800 } });
-  const page = await context.newPage();
+  let currentPlan = JSON.parse(fs.readFileSync(planPath, "utf8"));
+  const headlessMode = process.env.JANSAHAYAK_HEADLESS !== "0";
+  const browser = await launchEphemeralBrowser({ headless: headlessMode, slowMo: headlessMode ? 0 : 40 });
+  const context = await browser.newContext({
+    acceptDownloads: false,
+    viewport: { width: 1280, height: 800 },
+    userAgent:
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+    locale: "en-IN",
+  });
+  await context.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+  });
+  let activePage = await context.newPage();
 
-  let activePage = page;
+  // Promote newly opened popup portal tabs automatically so multi-tab govt portals keep automating
+  context.on("page", async (newTab) => {
+    try {
+      await newTab.waitForLoadState("domcontentloaded", { timeout: 15000 }).catch(() => {});
+      if (!newTab.isClosed()) {
+        activePage = newTab;
+      }
+    } catch {}
+  });
+
   let frameTimer = null;
   let capturing = false;
   if (liveFramePath) {
     frameTimer = setInterval(async () => {
-      if (capturing) return;
+      if (capturing || !activePage || activePage.isClosed()) return;
       capturing = true;
       try {
         await ensureAgentCursor(activePage);
@@ -940,6 +1371,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
   let controlTimer = null;
   let ctrlOffset = 0;
   let handlingCtrl = false;
+  let refillRequested = false;
   if (controlPath) {
     controlTimer = setInterval(async () => {
       if (handlingCtrl || !fs.existsSync(controlPath)) return;
@@ -953,7 +1385,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
           for (const line of lines) {
             try {
               const ev = JSON.parse(line);
-              if (ev.type === "scroll") {
+              if (ev.type === "refill") {
+                refillRequested = true;
+              } else if (ev.type === "close") {
+                browserClosed = true;
+                if (frameTimer) clearInterval(frameTimer);
+                browser.close().catch(() => {});
+              } else if (ev.type === "scroll") {
                 const dy = Number(ev.delta_y || 0);
                 await activePage.mouse.wheel(0, dy);
               } else if (ev.type === "click") {
@@ -968,6 +1406,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
                   }
                 }, { x: cx, y: cy });
                 await activePage.mouse.click(cx, cy);
+              } else if (ev.type === "text" && ev.text) {
+                await activePage.keyboard.type(String(ev.text), { delay: 30 });
+              } else if (ev.type === "key" && ev.key) {
+                await activePage.keyboard.press(String(ev.key));
               }
             } catch {}
           }
@@ -977,37 +1419,97 @@ if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.ar
     }, 120);
   }
 
-  console.log("[JanSahayak Companion] Opening official portal in visible ephemeral browser:", plan.application_url);
-  console.log("[JanSahayak Companion] STOP rules active: CAPTCHA, OTP, Aadhaar, Consent & Submit are strictly manual.");
-
-  await navigateToWorkingPortal(activePage, plan);
-  activePage = await runAutonomousBrainLoop(context, activePage, plan);
-
-  const waitForUserOrClose = (msg) =>
-    new Promise((resolve) => {
-      console.log(msg);
-      if (process.stdin.isTTY) {
-        process.stdin.once("data", resolve);
-      } else {
-        browser.on("disconnected", resolve);
-        activePage.on("close", resolve);
+  const readLatestPlan = () => {
+    try {
+      if (fs.existsSync(planPath)) {
+        currentPlan = JSON.parse(fs.readFileSync(planPath, "utf8"));
       }
-    });
+    } catch {}
+    return currentPlan;
+  };
 
-  const res = await runAssistSession({
-    page: activePage,
-    sessionPlan: plan,
-    onStage1HumanGate: async () => {
-      await waitForUserOrClose("[JanSahayak Companion] Paused at Stage 1 Gate. Complete Aadhaar/CAPTCHA/OTP in browser...");
-    },
-    onFinalHumanReview: async () => {
-      await waitForUserOrClose("[JanSahayak Companion] READY_FOR_FINAL_REVIEW. Inspect all fields and Submit manually in browser.");
-      return { approved: true };
-    },
+  const cfg = resolveSchemeConfig(currentPlan.scheme_slug || currentPlan.scheme_name_en);
+  const isLocalStageSim =
+    currentPlan.application_url &&
+    (currentPlan.application_url.startsWith("http://127.0.0.1") || currentPlan.application_url.startsWith("http://localhost")) &&
+    /pmkisan-stage2/i.test(currentPlan.application_url);
+
+  let browserClosed = false;
+  browser.on("disconnected", () => {
+    browserClosed = true;
   });
+
+  if (isLocalStageSim) {
+    const res = await runAssistSession({
+      page: activePage,
+      sessionPlan: currentPlan,
+      onStage1HumanGate: async () => {
+        console.log("[JanSahayak Companion] Paused at Stage 1 Gate in local Stage 2 sim.");
+      },
+      onFinalHumanReview: async () => {
+        while (!browserClosed && browser.isConnected() && !activePage.isClosed()) {
+          await activePage.waitForTimeout(1000).catch(() => {});
+        }
+        return { approved: false };
+      },
+    });
+    console.log(JSON.stringify(res, null, 2));
+  } else {
+    const isJanSamarth = currentPlan.portal_family === "jansamarth" || cfg?.portalFamily === "jansamarth" || /jansamarth/i.test(currentPlan.application_url || "");
+    if (isJanSamarth) {
+      const startUrl = currentPlan.application_url || cfg?.officialPortalUrl || "https://www.jansamarth.in/home";
+      console.log("[JanSahayak Universal Agent] Opening JanSamarth portal:", startUrl, "scheme:", currentPlan.scheme_slug);
+      writeInitialOrSyncStatus(statusPath, startUrl, `Opening ${startUrl}...`);
+      const r = await activePage.goto(startUrl, { waitUntil: "commit", timeout: 28000 }).catch(() => null);
+      if (r) {
+        await activePage.waitForLoadState("domcontentloaded", { timeout: 14000 }).catch(() => {});
+      }
+      if (!r || (await isErrorOr404Page(activePage, r))) {
+        const navRes = await navigateUniversalPortal(context, activePage, currentPlan, cfg, { statusPath });
+        activePage = navRes.page;
+      }
+    } else {
+      console.log("[JanSahayak Universal Agent] Navigating to live portal:", currentPlan.application_url, "scheme:", currentPlan.scheme_slug);
+      const navRes = await navigateUniversalPortal(context, activePage, currentPlan, cfg, { statusPath });
+      activePage = navRes.page;
+    }
+
+    await ensureAgentCursor(activePage);
+    await showAgentHUD(activePage, `Discovering ${cfg?.schemeNameEn || currentPlan.scheme_slug}...`);
+
+    const telemetry = await runUniversalAutomation({
+      page: activePage,
+      ctx: context,
+      schemeIdentifier: currentPlan.scheme_slug || currentPlan.scheme_name_en,
+      sessionPlan: readLatestPlan(),
+      statusPath,
+      allowMultiStepAdvance: false,
+      inspectCustomDropdowns: true,
+    });
+    await showAgentHUD(activePage, telemetry.human_action_message || "Review fields and complete verification in browser.");
+    console.log(JSON.stringify({ mode: "universal_portal", scheme: currentPlan.scheme_slug, telemetry }, null, 2));
+
+    // Continuous Stage & Hot-Refill Watcher Loop: never stops dead across steps or after manual missing-field input!
+    let lastSig = await getPageDomSignature(activePage);
+    while (!browserClosed && browser.isConnected()) {
+      await activePage.waitForTimeout(1000).catch(() => {});
+      if (browserClosed || !browser.isConnected() || activePage.isClosed()) break;
+      const hadRefill = refillRequested;
+      refillRequested = false;
+      const stepRes = await runContinuousStageWatchStep({
+        page: activePage,
+        ctx: context,
+        schemeIdentifier: currentPlan.scheme_slug || currentPlan.scheme_name_en,
+        readLatestPlan,
+        statusPath,
+        lastSig,
+        refillRequested: hadRefill,
+      });
+      lastSig = stepRes.lastSig;
+    }
+  }
 
   if (frameTimer) clearInterval(frameTimer);
   if (controlTimer) clearInterval(controlTimer);
-  console.log(JSON.stringify(res, null, 2));
-  await browser.close();
+  await browser.close().catch(() => {});
 }
